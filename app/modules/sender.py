@@ -13,6 +13,14 @@ from app.config import PROFESSIONS, settings
 from app.database import Database, utc_now_iso
 from app.modules.payments import create_stripe_checkout_session, format_currency_amount
 
+BRAND_BLUE = "#1E7AFF"
+BRAND_BLUE_2 = "#2A9DFF"
+BRAND_SOFT = "#EAF3FF"
+BRAND_INK = "#0F1B2D"
+BRAND_MUTED = "#6B7A90"
+BRAND_SURFACE = "#F1F5FA"
+BRAND_FOOTER = "#F4F7FB"
+
 
 def _choose_ab_version(lead_id: str, provider_id: str) -> str:
     """Deterministyczny podział A/B/C (33% / 33% / 33%)."""
@@ -33,7 +41,7 @@ def _profession_label(slug: str) -> str:
 
 def _urgency_label(urgency: str) -> str:
     return {
-        "urgente": "Urgente (hoje / imediato)",
+        "urgente": "Urgente, hoje / amanhã",
         "hoje": "Hoje / amanhã",
         "esta_semana": "Esta semana",
         "flexivel": "Flexível",
@@ -49,6 +57,48 @@ def _language_label(lang: str) -> str:
     }.get((lang or "pt").lower(), lang)
 
 
+def _brand_logo_html(size: int = 20) -> str:
+    """Email-safe ServiceApp wordmark + niebieski heksagon (bez łamania w Gmail/Outlook)."""
+    box = 28 if size >= 18 else 22
+    font_hex = 16 if size >= 18 else 12
+    return (
+        f'<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="display:inline-table;vertical-align:middle;">'
+        f'<tr>'
+        f'<td align="center" valign="middle" width="{box}" height="{box}" '
+        f'style="width:{box}px;height:{box}px;border-radius:8px;background:linear-gradient(135deg,{BRAND_BLUE},{BRAND_BLUE_2});'
+        f'color:#ffffff;font-size:{font_hex}px;font-weight:900;line-height:{box}px;text-align:center;">&#11041;</td>'
+        f'<td style="padding-left:8px;font-size:{size}px;font-weight:900;letter-spacing:-0.02em;color:{BRAND_INK};white-space:nowrap;">'
+        f'Service<span style="color:{BRAND_BLUE};">App</span>'
+        f'</td>'
+        f'</tr></table>'
+    )
+
+
+def _lead_row_html(label: str, value: str, is_last: bool = False) -> str:
+    border_style = "" if is_last else "border-bottom:1px solid #EDF2F8;"
+    return f"""
+      <tr>
+        <td valign="top" width="22" style="padding:11px 0;{border_style}">
+          <div style="width:10px;height:10px;border-radius:50%;background:{BRAND_BLUE};border:4px solid {BRAND_SOFT};margin-top:2px;"></div>
+        </td>
+        <td valign="top" style="padding:11px 0 11px 10px;{border_style}font-size:14.5px;line-height:1.45;color:{BRAND_INK};">
+          <strong style="font-weight:800;">{label}:</strong> <span style="font-weight:500;">{value}</span>
+        </td>
+      </tr>"""
+
+
+def _check_item_html(text: str) -> str:
+    return f"""
+      <tr>
+        <td valign="top" width="28" style="padding:5px 0;">
+          <div style="width:20px;height:20px;border-radius:50%;background:{BRAND_BLUE};color:#ffffff;font-size:12px;font-weight:900;line-height:20px;text-align:center;">&#10003;</div>
+        </td>
+        <td valign="top" style="padding:5px 0 5px 8px;font-size:14px;font-weight:600;line-height:1.4;color:{BRAND_INK};">
+          {text}
+        </td>
+      </tr>"""
+
+
 def render_email_step(
     email_id: str,
     step: int,
@@ -58,8 +108,8 @@ def render_email_step(
     weekly_count: int = 3,
 ) -> Tuple[str, str, str]:
     """
-    Zwraca (subject_version, subject, html_body) w języku portugalskim (PT-BR) dla São Paulo.
-    Link pobierania aplikacji prowadzi przez tracker bezpośrednio na https://mobile.serviceapp.mobi?ref=lead_id.
+    Zwraca (subject_version, subject, html_body) w języku portugalskim (PT-BR) dla São Paulo,
+    w nowoczesnej szacie graficznej ServiceApp (zgodnej z przesłanym szablonem).
     """
     first_name = provider["name"].split()[0]
     prof = _profession_label(lead["service_category"])
@@ -67,6 +117,7 @@ def render_email_step(
     dist_str = f"{distance_km:.1f} km"
     val_brl = int(lead.get("estimated_value_brl") or 300)
     price_label = format_currency_amount(int(settings.lead_price_brl) * 100, "brl")
+    match_pct = min(98, max(88, int(round(float(lead.get("confidence") or 0.95) * 100))))
 
     is_public_backend = (
         settings.public_base_url.startswith("https://")
@@ -86,17 +137,62 @@ def render_email_step(
         except Exception:
             stripe_url = None
 
+    app_url = settings.serviceapp_download_url.rstrip("/") + "/"
     if is_public_backend:
         buy_url = stripe_url or f"{settings.public_base_url}/track/click/{email_id}?target=buy"
         download_url = f"{settings.public_base_url}/track/click/{email_id}?target=download"
         unsub_url = f"{settings.public_base_url}/unsubscribe/{provider['provider_id']}"
-        open_pixel_html = f'<img src="{settings.public_base_url}/track/open/{email_id}.gif" width="1" height="1" alt="" style="display:none;" />'
+        open_pixel_html = (
+            f'<img src="{settings.public_base_url}/track/open/{email_id}.gif" '
+            f'width="1" height="1" alt="" style="display:none;" />'
+        )
     else:
-        base_app = settings.serviceapp_download_url.rstrip("/") + "/"
-        buy_url = stripe_url or f"{base_app}?ref={lead['lead_id']}&action=buy&pid={provider['provider_id']}"
-        download_url = f"{base_app}?ref={lead['lead_id']}&pid={provider['provider_id']}"
+        buy_url = stripe_url or f"{app_url}?ref={lead['lead_id']}&action=buy&pid={provider['provider_id']}"
+        download_url = f"{app_url}?ref={lead['lead_id']}&pid={provider['provider_id']}"
         unsub_url = f"mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp%20({provider['email']})"
         open_pixel_html = ""
+
+    footer_html = f"""
+      <!-- 7. FOOTER -->
+      <tr>
+        <td style="padding-top:24px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:{BRAND_FOOTER};border-radius:0 0 20px 20px;">
+            <tr>
+              <td align="center" style="padding:22px 20px;">
+                {_brand_logo_html(size=15)}
+                <p style="margin:12px 0 0;font-size:12.5px;font-weight:700;line-height:1.6;color:{BRAND_INK};">
+                  <a href="{download_url}" style="color:{BRAND_BLUE};text-decoration:none;">mobile.serviceapp.mobi</a>
+                  <span style="color:#B9C6D6;margin:0 6px;">|</span>
+                  <a href="mailto:office@serviceapp.mobi" style="color:{BRAND_INK};text-decoration:none;">Ajuda</a>
+                  <span style="color:#B9C6D6;margin:0 6px;">|</span>
+                  <a href="{unsub_url}" style="color:{BRAND_INK};text-decoration:none;">Descadastrar</a>
+                </p>
+                <p style="margin:12px auto 0;max-width:440px;font-size:11.5px;line-height:1.6;color:{BRAND_MUTED};">
+                  Não exibimos o telefone do cliente no e-mail para proteger sua privacidade (LGPD). O número é liberado imediatamente após a confirmação.
+                </p>
+                <p style="margin:10px 0 0;font-size:11.5px;font-weight:600;color:{BRAND_MUTED};">
+                  &copy; 2026 ServiceApp &bull; mobile.serviceapp.mobi
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>"""
+
+    top_bar_html = f"""
+      <!-- 1. TOP BAR -->
+      <tr>
+        <td style="padding:18px 20px 14px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              <td align="left" valign="middle">{_brand_logo_html(size=18)}</td>
+              <td align="right" valign="middle">
+                <a href="{download_url}" style="font-size:13px;font-weight:700;color:{BRAND_BLUE};text-decoration:underline;">mobile.serviceapp.mobi</a>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>"""
 
     if step == 1:
         version = _choose_ab_version(lead["lead_id"], provider["provider_id"])
@@ -107,128 +203,267 @@ def render_email_step(
         else:
             subject = f"Pedido de ~R$ {val_brl} em {loc} aguardando {prof} ({dist_str})"
 
-        html = f"""<!DOCTYPE html>
-<html lang="pt-BR">
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1f2937; background:#f8fafc; padding: 24px;">
-  <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 28px; border: 1px solid #e5e7eb;">
-    <p style="margin-top:0; font-size: 16px;">Olá <strong>{first_name}</strong>,</p>
-    <p style="font-size: 15px; line-height: 1.5;">
-      Encontramos um novo cliente em <strong>{loc}</strong> que combina com a sua especialidade (<strong>{prof}</strong>) e está a apenas <strong>{dist_str}</strong> de você.
-    </p>
+        lead_rows = (
+            _lead_row_html("Serviço", lead["service_detail"])
+            + _lead_row_html("Local", f"{loc} — {dist_str} de você")
+            + _lead_row_html("Prazo", _urgency_label(lead["urgency"]))
+            + _lead_row_html("Idioma do cliente", _language_label(lead["language"]))
+            + _lead_row_html("Valor estimado", f"~R$ {val_brl}")
+            + _lead_row_html("Especialidade", prof, is_last=True)
+        )
 
-    <div style="background: #f1f5f9; border-left: 4px solid #2563eb; padding: 16px; border-radius: 8px; margin: 20px 0;">
-      <div style="font-size: 12px; text-transform: uppercase; color: #2563eb; font-weight: 700; letter-spacing: 0.05em;">
-        PEDIDO #{lead['lead_id'].upper()} — AGUARDANDO CONTATO
-      </div>
-      <p style="margin: 8px 0 4px;"><strong>Serviço:</strong> {lead['service_detail']}</p>
-      <p style="margin: 4px 0;"><strong>Local:</strong> {loc} ({dist_str} de você)</p>
-      <p style="margin: 4px 0;"><strong>Prazo:</strong> {_urgency_label(lead['urgency'])}</p>
-      <p style="margin: 4px 0;"><strong>Idioma do cliente:</strong> {_language_label(lead['language'])}</p>
-      <p style="margin: 4px 0;"><strong>Valor estimado do serviço:</strong> ~R$ {val_brl}</p>
-    </div>
+        body_rows = f"""
+      <!-- 2. HERO -->
+      <tr>
+        <td style="padding:0 20px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+            style="background:{BRAND_BLUE};background-image:linear-gradient(135deg,{BRAND_BLUE} 0%,{BRAND_BLUE_2} 100%);border-radius:20px;">
+            <tr>
+              <td style="padding:24px 22px;color:#ffffff;">
+                <div style="display:inline-block;background:rgba(255,255,255,0.2);border-radius:999px;padding:6px 12px;font-size:11px;font-weight:900;letter-spacing:0.08em;color:#ffffff;">
+                  &#9679; AGUARDANDO &bull; URGENTE
+                </div>
+                <h1 style="margin:14px 0 0;font-size:28px;font-weight:900;line-height:1.08;letter-spacing:-0.02em;color:#ffffff;">
+                  Olá {first_name}, você tem um novo pedido por perto!
+                </h1>
+                <p style="margin:12px 0 0;font-size:14.5px;line-height:1.5;color:#F0F6FF;">
+                  O Agente ServiceApp encontrou este cliente agora — <strong>{dist_str} de você</strong>
+                </p>
+                <p style="margin:14px 0 0;font-size:12.5px;font-weight:700;color:#EAF3FF;">
+                  &#128205; {loc} &bull; Compatibilidade {match_pct}%
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
 
-    <p style="font-size: 14px; color: #4b5563;">
-      O cliente está aguardando retorno. Protegemos o telefone dele até a liberação do contato (LGPD).
-    </p>
+      <!-- 3. MAIN CARD -->
+      <tr>
+        <td style="padding:16px 20px 0;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+            style="background:#ffffff;border:1.5px solid {BRAND_SOFT};border-radius:20px;">
+            <tr>
+              <td style="padding:20px;">
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                  <tr>
+                    <td align="left" valign="top">
+                      <p style="margin:0;font-size:11px;font-weight:900;letter-spacing:0.16em;color:{BRAND_BLUE};">
+                        PEDIDO #{lead['lead_id'].upper()}
+                      </p>
+                      <h2 style="margin:6px 0 0;font-size:19px;font-weight:900;line-height:1.2;color:{BRAND_INK};">
+                        {lead['service_detail']}
+                      </h2>
+                    </td>
+                    <td align="right" valign="top" style="padding-left:10px;">
+                      <span style="display:inline-block;background:{BRAND_SOFT};color:{BRAND_BLUE};border-radius:999px;padding:5px 10px;font-size:11px;font-weight:900;white-space:nowrap;">
+                        &#9889; URGENTE
+                      </span>
+                    </td>
+                  </tr>
+                </table>
 
-    <div style="text-align: center; margin: 24px 0;">
-      <a href="{buy_url}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; padding: 14px 24px; border-radius: 8px; font-size: 15px;">
-        COMPRAR DADOS DE CONTATO — {price_label}
-      </a>
-      <p style="font-size: 12px; color: #6b7280; margin-top: 8px;">
-        Após a confirmação, você recebe na hora: nome, telefone/WhatsApp e bairro do cliente.
-      </p>
-    </div>
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:10px;">
+                  {lead_rows}
+                </table>
 
-    <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 24px 0;" />
+                <!-- Progress bar -->
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+                  style="margin-top:16px;background:{BRAND_SOFT};border-radius:16px;">
+                  <tr>
+                    <td style="padding:14px 16px;">
+                      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                        <tr>
+                          <td align="left" style="font-size:13px;font-weight:800;color:{BRAND_INK};">Compatibilidade: {match_pct}%</td>
+                          <td align="right" style="font-size:12px;font-weight:700;color:{BRAND_BLUE};">Muito alta</td>
+                        </tr>
+                      </table>
+                      <div style="margin-top:9px;height:10px;background:#ffffff;border-radius:999px;overflow:hidden;">
+                        <div style="width:{match_pct}%;height:10px;background:linear-gradient(90deg,{BRAND_BLUE},{BRAND_BLUE_2});border-radius:999px;"></div>
+                      </div>
+                      <p style="margin:8px 0 0;font-size:12px;color:#4B5E77;">
+                        Localização + Especialidade + Idioma
+                      </p>
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
 
-    <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; padding: 18px;">
-      <h3 style="margin: 0 0 8px; color: #065f46; font-size: 16px;">
-        NÃO PRECISA PAGAR POR CADA LEAD SEPARADO
-      </h3>
-      <p style="margin: 0 0 10px; font-size: 14px; color: #065f46;">
-        Baixe o aplicativo <strong>ServiceApp</strong> gratuitamente e ganhe:
-      </p>
-      <ul style="margin: 0 0 16px; padding-left: 18px; font-size: 14px; color: #064e3b; line-height: 1.6;">
-        <li><strong>3 primeiros leads grátis</strong> para testar (incluindo este!)</li>
-        <li>Alertas instantâneos no celular de novos pedidos na sua região</li>
-        <li>Recepcionista de IA que atende clientes enquanto você trabalha</li>
-        <li>Agenda e pagamentos em 1 só aplicativo</li>
-      </ul>
-      <div style="text-align: center;">
-        <a href="{download_url}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; padding: 13px 22px; border-radius: 8px; font-size: 15px;">
-          BAIXAR SERVICEAPP — GRÁTIS (3 LEADS)
-        </a>
-      </div>
-    </div>
+      <!-- 4. CTA BUTTONS -->
+      <tr>
+        <td style="padding:16px 20px 0;">
+          <a href="{buy_url}"
+            style="display:block;background:{BRAND_BLUE};color:#ffffff;text-decoration:none;text-align:center;font-size:15px;font-weight:900;padding:16px 20px;border-radius:16px;">
+            COMPRAR DADOS DE CONTATO &mdash; {price_label}
+          </a>
+          <p style="margin:10px 0 0;text-align:center;font-size:12px;line-height:1.5;color:{BRAND_MUTED};">
+            Pagamento seguro via Stripe &bull; Cartão &bull; Apple Pay &bull; Google Pay &bull; Pix
+          </p>
+          <a href="{download_url}"
+            style="display:block;margin-top:12px;background:#ffffff;color:{BRAND_BLUE};border:2px solid {BRAND_BLUE};text-decoration:none;text-align:center;font-size:13.5px;font-weight:900;padding:13px 20px;border-radius:16px;">
+            BAIXAR SERVICEAPP &mdash; 3 LEADS GRÁTIS
+          </a>
+        </td>
+      </tr>
 
-    <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
-      Não quer mais receber alertas de pedidos em São Paulo?
-      <a href="{unsub_url}" style="color: #6b7280;">Clique aqui para descadastrar</a>.<br/>
-      Equipe ServiceApp • mobile.serviceapp.mobi
-    </p>
-    {open_pixel_html}
-  </div>
-</body>
-</html>"""
-        return version, subject, html
+      <!-- 5. LIGHT BLUE CARD -->
+      <tr>
+        <td style="padding:20px 20px 0;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+            style="background:{BRAND_SOFT};border-radius:20px;">
+            <tr>
+              <td style="padding:20px;">
+                <h3 style="margin:0;font-size:17px;font-weight:900;line-height:1.25;color:{BRAND_INK};">
+                  &#10024; Não quer pagar por cada lead?
+                </h3>
+                <p style="margin:6px 0 14px;font-size:13px;line-height:1.5;color:#4B5E77;">
+                  Comece com leads grátis no aplicativo e receba alertas antes da concorrência.
+                </p>
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                  {_check_item_html("3 primeiros leads grátis para testar (incluindo este!)")}
+                  {_check_item_html("Notificações de novos pedidos na hora no celular")}
+                  {_check_item_html("Recepcionista de IA atende por você enquanto trabalha")}
+                </table>
+                <p style="margin:14px 0 0;">
+                  <a href="{download_url}" style="font-size:14px;font-weight:800;color:{BRAND_BLUE};text-decoration:none;">
+                    Conhecer o ServiceApp &rsaquo;
+                  </a>
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+
+      <!-- 6. WHAT YOU GET -->
+      <tr>
+        <td style="padding:22px 20px 0;">
+          <h3 style="margin:0 0 12px;font-size:17px;font-weight:900;color:{BRAND_INK};">
+            O que você recebe após a confirmação?
+          </h3>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+            <tr>
+              <td width="33%" valign="top" style="padding-right:6px;">
+                <div style="background:#F7FAFF;border:1px solid {BRAND_SOFT};border-radius:16px;padding:14px;">
+                  <div style="font-size:18px;margin-bottom:8px;">&#128222;</div>
+                  <p style="margin:0;font-size:13.5px;font-weight:800;color:{BRAND_INK};">Nome e telefone</p>
+                  <p style="margin:4px 0 0;font-size:12px;line-height:1.4;color:{BRAND_MUTED};">Contato direto do cliente.</p>
+                </div>
+              </td>
+              <td width="33%" valign="top" style="padding:0 3px;">
+                <div style="background:#F7FAFF;border:1px solid {BRAND_SOFT};border-radius:16px;padding:14px;">
+                  <div style="font-size:18px;margin-bottom:8px;">&#128205;</div>
+                  <p style="margin:0;font-size:13.5px;font-weight:800;color:{BRAND_INK};">Local exato</p>
+                  <p style="margin:4px 0 0;font-size:12px;line-height:1.4;color:{BRAND_MUTED};">{loc}.</p>
+                </div>
+              </td>
+              <td width="33%" valign="top" style="padding-left:6px;">
+                <div style="background:#F7FAFF;border:1px solid {BRAND_SOFT};border-radius:16px;padding:14px;">
+                  <div style="font-size:18px;margin-bottom:8px;">&#9889;</div>
+                  <p style="margin:0;font-size:13.5px;font-weight:800;color:{BRAND_INK};">Ligue na hora</p>
+                  <p style="margin:4px 0 0;font-size:12px;line-height:1.4;color:{BRAND_MUTED};">Não espere &mdash; fale primeiro.</p>
+                </div>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>"""
 
     elif step == 2:
         version = "SEQ2"
         subject = f"Esse pedido em {loc} vai para outro {prof} em breve"
-        html = f"""<!DOCTYPE html>
-<html lang="pt-BR">
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1f2937; background:#f8fafc; padding: 24px;">
-  <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 28px; border: 1px solid #e5e7eb;">
-    <p>Olá <strong>{first_name}</strong>,</p>
-    <p>
-      O pedido de ontem em <strong>{loc}</strong> ({lead['service_detail']}) ainda está disponível, mas também enviamos para outros <strong>2 profissionais de {prof}</strong> na sua região.
-    </p>
-    <p><strong>Quem liberar o contato ou baixar o ServiceApp primeiro fica com o cliente.</strong></p>
-    <div style="text-align: center; margin: 24px 0;">
-      <a href="{download_url}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; padding: 14px 24px; border-radius: 8px;">
-        VER PEDIDO GRÁTIS NO SERVICEAPP
-      </a>
-    </div>
-    <p style="text-align:center; font-size:13px;">
-      Ou <a href="{buy_url}" style="color:#2563eb;">comprar apenas este contato por {price_label}</a>.
-    </p>
-    <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
-      <a href="{unsub_url}" style="color: #6b7280;">Descadastrar deste tipo de alerta</a> • Equipe ServiceApp
-    </p>
-    {open_pixel_html}
-  </div>
-</body>
-</html>"""
-        return version, subject, html
+        body_rows = f"""
+      <tr>
+        <td style="padding:0 20px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+            style="background:{BRAND_BLUE};background-image:linear-gradient(135deg,{BRAND_BLUE} 0%,{BRAND_BLUE_2} 100%);border-radius:20px;">
+            <tr>
+              <td style="padding:24px 22px;color:#ffffff;">
+                <div style="display:inline-block;background:rgba(255,255,255,0.2);border-radius:999px;padding:6px 12px;font-size:11px;font-weight:900;letter-spacing:0.08em;color:#ffffff;">
+                  &#9200; ÚLTIMA CHAMADA
+                </div>
+                <h1 style="margin:14px 0 0;font-size:24px;font-weight:900;line-height:1.15;color:#ffffff;">
+                  Olá {first_name}, este cliente em {loc} ainda aguarda contato
+                </h1>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:18px 20px 0;font-size:15px;line-height:1.6;color:{BRAND_INK};">
+          <p style="margin:0 0 12px;">
+            O pedido de ontem em <strong>{loc}</strong> (<em>{lead['service_detail']}</em>) ainda está disponível, mas também enviamos para outros <strong>2 profissionais de {prof}</strong> na sua região.
+          </p>
+          <p style="margin:0 0 18px;">
+            <strong>Quem liberar o contato ou baixar o ServiceApp primeiro fica com o cliente.</strong>
+          </p>
+          <a href="{download_url}"
+            style="display:block;background:{BRAND_BLUE};color:#ffffff;text-decoration:none;text-align:center;font-size:15px;font-weight:900;padding:15px 20px;border-radius:16px;">
+            VER PEDIDO GRÁTIS NO SERVICEAPP
+          </a>
+          <a href="{buy_url}"
+            style="display:block;margin-top:12px;background:#ffffff;color:{BRAND_BLUE};border:2px solid {BRAND_BLUE};text-decoration:none;text-align:center;font-size:13.5px;font-weight:900;padding:13px 20px;border-radius:16px;">
+            COMPRAR APENAS ESTE CONTATO &mdash; {price_label}
+          </a>
+        </td>
+      </tr>"""
 
     else:
         version = "SEQ3"
         subject = f"{weekly_count} novos pedidos em São Paulo esta semana para {prof}"
-        html = f"""<!DOCTYPE html>
+        body_rows = f"""
+      <tr>
+        <td style="padding:0 20px;">
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"
+            style="background:{BRAND_BLUE};background-image:linear-gradient(135deg,{BRAND_BLUE} 0%,{BRAND_BLUE_2} 100%);border-radius:20px;">
+            <tr>
+              <td style="padding:24px 22px;color:#ffffff;">
+                <div style="display:inline-block;background:rgba(255,255,255,0.2);border-radius:999px;padding:6px 12px;font-size:11px;font-weight:900;letter-spacing:0.08em;color:#ffffff;">
+                  &#128293; RESUMO DA SEMANA &bull; SÃO PAULO
+                </div>
+                <h1 style="margin:14px 0 0;font-size:24px;font-weight:900;line-height:1.15;color:#ffffff;">
+                  {weekly_count} novos pedidos para {prof} esta semana
+                </h1>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+      <tr>
+        <td style="padding:18px 20px 0;font-size:15px;line-height:1.6;color:{BRAND_INK};">
+          <p style="margin:0 0 12px;">Olá <strong>{first_name}</strong>,</p>
+          <p style="margin:0 0 16px;">
+            Não enviamos mais cada pedido individual por e-mail &mdash; todos os clientes de <strong>{prof}</strong> em São Paulo aparecem em tempo real no aplicativo <strong>ServiceApp</strong> (e você começa com <strong>3 leads grátis</strong>).
+          </p>
+          <a href="{download_url}"
+            style="display:block;background:{BRAND_BLUE};color:#ffffff;text-decoration:none;text-align:center;font-size:15px;font-weight:900;padding:15px 20px;border-radius:16px;">
+            BAIXAR SERVICEAPP E VER TODOS OS PEDIDOS
+          </a>
+        </td>
+      </tr>"""
+
+    html = f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<body style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; color: #1f2937; background:#f8fafc; padding: 24px;">
-  <div style="max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 12px; padding: 28px; border: 1px solid #e5e7eb;">
-    <p>Olá <strong>{first_name}</strong>,</p>
-    <p>
-      Nesta semana encontramos <strong>{weekly_count} novos pedidos</strong> para <strong>{prof}</strong> em São Paulo.
-    </p>
-    <p>
-      Não enviamos mais cada pedido individual por e-mail — todos os clientes da sua região aparecem em tempo real no aplicativo <strong>ServiceApp</strong> (e você começa com <strong>3 leads grátis</strong>).
-    </p>
-    <div style="text-align: center; margin: 24px 0;">
-      <a href="{download_url}" style="display: inline-block; background: #059669; color: #ffffff; text-decoration: none; font-weight: 700; padding: 14px 24px; border-radius: 8px;">
-        BAIXAR SERVICEAPP E VER TODOS OS PEDIDOS
-      </a>
-    </div>
-    <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
-      <a href="{unsub_url}" style="color: #6b7280;">Descadastrar</a> • Equipe ServiceApp
-    </p>
-    {open_pixel_html}
-  </div>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{subject}</title>
+</head>
+<body style="margin:0;padding:20px 10px;background:{BRAND_SURFACE};font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:{BRAND_INK};">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:20px;border:1px solid #DCE8F7;">
+    {top_bar_html}
+    {body_rows}
+    {footer_html}
+  </table>
+  {open_pixel_html}
 </body>
 </html>"""
-        return version, subject, html
+    return version, subject, html
 
 
 def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
