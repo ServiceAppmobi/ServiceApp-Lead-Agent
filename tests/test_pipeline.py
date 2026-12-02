@@ -451,6 +451,84 @@ def test_sync_lead_requires_cron_sync_token() -> None:
         settings.cron_sync_token = prev_token
 
 
+def test_bluesky_crawler_filters_news_and_ingests_sp_lead(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.modules.crawler import crawl_bluesky_saopaulo
+
+    db = _make_temp_db()
+    yesterday_iso = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT14:00:00Z")
+
+    mock_posts = [
+        {
+            "uri": "at://did:plc:abc/app.bsky.feed.post/3test123",
+            "author": {"handle": "marianazzz.bsky.social", "displayName": "Mariana"},
+            "record": {
+                "text": "INDICASKY Alguém tem encanador firmeza na cidade de SP para indicar?",
+                "createdAt": yesterday_iso,
+                "langs": ["pt"],
+            },
+        },
+        {
+            "uri": "at://did:plc:bot1/app.bsky.feed.post/3news123",
+            "author": {"handle": "g1-bot-rss.adilson.net.br", "displayName": "G1 Bot"},
+            "record": {
+                "text": "Alguém indica? Pedreiro sofre acidente em obra na zona sul de SP hoje",
+                "createdAt": yesterday_iso,
+                "langs": ["pt"],
+            },
+            "embed": {"external": {"uri": "https://g1.globo.com/sp/sao-paulo/noticia/2026/12/01/x.ghtml"}},
+        },
+        {
+            "uri": "at://did:plc:old1/app.bsky.feed.post/3old123",
+            "author": {"handle": "antigo.bsky.social", "displayName": "Antigo"},
+            "record": {
+                "text": "Preciso de eletricista em São Paulo urgente hoje!",
+                "createdAt": "2024-01-10T12:00:00Z",
+                "langs": ["pt"],
+            },
+        },
+        {
+            "uri": "at://did:plc:rio1/app.bsky.feed.post/3rio123",
+            "author": {"handle": "carioca.bsky.social", "displayName": "Carioca"},
+            "record": {
+                "text": "Alguém indica eletricista no Rio de Janeiro? Preciso para amanhã",
+                "createdAt": yesterday_iso,
+                "langs": ["pt"],
+            },
+        },
+        {
+            "uri": "at://did:plc:promo1/app.bsky.feed.post/3promo123",
+            "author": {"handle": "promo.bsky.social", "displayName": "Promo"},
+            "record": {
+                "text": "Pessoal de SP, se estiverem precisando de eletricista, eu recomendo a Eletrica XYZ",
+                "createdAt": yesterday_iso,
+                "langs": ["pt"],
+            },
+        },
+    ]
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"posts": mock_posts}
+
+    def fake_get(*args, **kwargs):
+        return FakeResp()
+
+    monkeypatch.setattr("app.modules.crawler.httpx.get", fake_get)
+
+    inserted = crawl_bluesky_saopaulo(db, max_age_days=14)
+    assert len(inserted) == 1
+
+    row = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
+    assert row is not None
+    assert row["author_name"] == "Mariana"
+    assert row["author_url"] == "https://bsky.app/profile/marianazzz.bsky.social/post/3test123"
+    assert row["source"].startswith("Bluesky SP")
+
+
+
 
 
 

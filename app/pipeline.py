@@ -7,6 +7,7 @@ from app.config import settings
 from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
+    crawl_bluesky_saopaulo,
     crawl_demo_sao_paulo_batch,
     crawl_free_web_saopaulo,
     crawl_gemini_google_search_saopaulo,
@@ -28,6 +29,7 @@ def run_full_cycle(
     crawl_free_web: bool = False,
     crawl_gemini_search: bool = False,
     crawl_google_news_rss: bool = False,
+    crawl_bluesky: bool = False,
     ensure_seed_providers: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -59,6 +61,8 @@ def run_full_cycle(
         crawled_ids.extend(crawl_gemini_google_search_saopaulo(db))
     if crawl_google_news_rss:
         crawled_ids.extend(crawl_google_news_rss_saopaulo(db))
+    if crawl_bluesky:
+        crawled_ids.extend(crawl_bluesky_saopaulo(db))
     if crawl_reddit:
         crawled_ids.extend(crawl_public_reddit_saopaulo(db))
     if crawl_free_web:

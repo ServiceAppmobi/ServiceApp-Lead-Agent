@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import httpx
 
-from app.config import INTENT_KEYWORDS, PROFESSIONS, settings
+from app.config import INTENT_KEYWORDS, PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
 from app.database import Database, utc_now_iso
 from app.models import RawPostIn
 from app.modules.provider_discovery import _ddg_html_search
@@ -320,5 +320,234 @@ def crawl_google_news_rss_saopaulo(db: Database, max_age_days: int = 14) -> List
                 inserted_ids.append(res["id"])
 
     return inserted_ids
+
+
+BLUESKY_SEARCH_URL = "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts"
+
+_BLUESKY_QUERIES = [
+    ("indicasky sp", "pt"),
+    ("indicasky São Paulo", "pt"),
+    ("eletricista sp", "pt"),
+    ("eletricista São Paulo", "pt"),
+    ("encanador sp", "pt"),
+    ("encanador São Paulo", "pt"),
+    ("diarista sp", "pt"),
+    ("ar condicionado sp", "pt"),
+    ("chaveiro sp", "pt"),
+    ("marido de aluguel sp", "pt"),
+    ("pintor sp", "pt"),
+    ("pedreiro sp", "pt"),
+    ("mecânico sp", "pt"),
+    ("frete mudança sp", "pt"),
+    ("carreto sp", "pt"),
+    ("veterinário sp", "pt"),
+    ("jardineiro sp", "pt"),
+    ("conserto celular sp", "pt"),
+    ("looking for sao paulo", "en"),
+]
+
+_BLUESKY_BOT_HANDLE_MARKERS = (
+    "bot",
+    "news",
+    "jornal",
+    "rss",
+    "noticias",
+    "g1-",
+    "folha",
+    "estadao",
+    "metropoles",
+    "uol",
+)
+
+_BLUESKY_NEWS_DOMAINS = (
+    "g1.globo.com",
+    "folha.uol",
+    "estadao.com",
+    "intercept.com.br",
+    "tribunaonline",
+    "metropoles.com",
+    "noticias.uol",
+    "vagas de emprego",
+)
+
+_BLUESKY_INTENT_EXTRA = (
+    "indicasky",
+    "indica",
+    "indicação",
+    "indicacao",
+    "recomenda",
+    "recomendação",
+    "recomendacao",
+    "alguém tem",
+    "alguem tem",
+    "conhece algum",
+    "conhece um",
+    "precisando de",
+    "preciso de",
+    "procuro",
+    "busco",
+    "looking for",
+    "anyone recommend",
+)
+
+_BLUESKY_SELF_PROMO_MARKERS = (
+    "eu recomendo",
+    "faço orçamento",
+    "faco orcamento",
+    "chame no zap",
+    "solicite orçamento",
+)
+
+_BLUESKY_ENGLISH_SERVICE_TERMS = (
+    "electrician",
+    "plumber",
+    "cleaner",
+    "handyman",
+    "locksmith",
+    "ac repair",
+    "mover",
+    "painter",
+    "mechanic",
+    "vet",
+)
+
+_BLUESKY_SP_GEO_TERMS = (
+    "são paulo",
+    "sao paulo",
+    "sampa",
+    "zona sul",
+    "zona oeste",
+    "zona leste",
+    "zona norte",
+    "abc",
+)
+
+
+def _is_sao_paulo_bsky_post(
+    handle: str,
+    text: str,
+    embed_uri: str,
+    created_at: str,
+    max_age_days: int,
+) -> bool:
+    """Waliduje, czy wpis z Bluesky to świeża, autentyczna prośba klienta z São Paulo."""
+    if len(text) < 20 or not created_at:
+        return False
+
+    lower_handle = handle.lower()
+    if any(marker in lower_handle for marker in _BLUESKY_BOT_HANDLE_MARKERS):
+        return False
+
+    lower_text = text.lower()
+    lower_embed = embed_uri.lower()
+    if any(dom in lower_text or dom in lower_embed for dom in _BLUESKY_NEWS_DOMAINS):
+        return False
+
+    if not is_recent_post_date(created_at[:10], max_age_days=max_age_days):
+        return False
+
+    if any(promo in lower_text for promo in _BLUESKY_SELF_PROMO_MARKERS):
+        return False
+
+    all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
+    all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
+    if not any(phrase in lower_text for phrase in all_intent_phrases):
+        return False
+
+    all_service_keywords = [
+        kw.lower() for cfg in PROFESSIONS.values() for kw in cfg.keywords_pt
+    ]
+    all_service_keywords.extend(_BLUESKY_ENGLISH_SERVICE_TERMS)
+    if not any(kw in lower_text for kw in all_service_keywords):
+        return False
+
+    neighborhood_terms = [n.lower() for n in SAO_PAULO_NEIGHBORHOODS.keys()]
+    has_sp_geo = (
+        any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
+        or bool(re.search(r"\bsp\b", lower_text))
+        or any(nb in lower_text for nb in neighborhood_terms)
+    )
+    return has_sp_geo
+
+
+def _build_bsky_post_url(uri: str, handle: str) -> str:
+    m = re.match(r"^at://[^/]+/app\.bsky\.feed\.post/([^/]+)$", uri.strip())
+    if m and handle:
+        return f"https://bsky.app/profile/{handle}/post/{m.group(1)}"
+    return f"https://bsky.app/profile/{handle}" if handle else ""
+
+
+def crawl_bluesky_saopaulo(
+    db: Database,
+    max_age_days: int = 14,
+    limit_per_query: int = 25,
+) -> List[str]:
+    """
+    Darmowy crawler na publiczne API Bluesky (`api.bsky.app/xrpc/app.bsky.feed.searchPosts`).
+    Bez logowania i bez parametru `cursor` (który powoduje 403).
+    """
+    inserted_ids: List[str] = []
+    since_iso = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    seen_uris: set[str] = set()
+
+    for query_str, lang_code in _BLUESKY_QUERIES:
+        try:
+            resp = httpx.get(
+                BLUESKY_SEARCH_URL,
+                params={
+                    "q": query_str,
+                    "sort": "latest",
+                    "limit": limit_per_query,
+                    "since": since_iso,
+                    "lang": lang_code,
+                },
+                headers={"User-Agent": "ServiceAppLeadAgent/1.0 (+https://serviceapp.mobi)"},
+                timeout=8.0,
+            )
+            if resp.status_code != 200:
+                continue
+            posts = resp.json().get("posts", [])
+        except Exception:
+            continue
+
+        for post_obj in posts:
+            if not isinstance(post_obj, dict):
+                continue
+            uri = str(post_obj.get("uri") or "").strip()
+            if not uri or uri in seen_uris:
+                continue
+            seen_uris.add(uri)
+
+            author = post_obj.get("author") or {}
+            handle = str(author.get("handle") or "").strip()
+            display_name = str(author.get("displayName") or "").strip()
+
+            record = post_obj.get("record") or {}
+            text = str(record.get("text") or "").strip()
+            created_at = str(record.get("createdAt") or "").strip()
+            langs = record.get("langs") or []
+            detected_lang = str(langs[0] if langs else lang_code or "pt")[:5].lower()
+
+            embed = post_obj.get("embed") or {}
+            external = embed.get("external") or {}
+            embed_uri = str(external.get("uri") or "").strip()
+
+            if not _is_sao_paulo_bsky_post(handle, text, embed_uri, created_at, max_age_days):
+                continue
+
+            post_url = _build_bsky_post_url(uri, handle)
+            raw_post = RawPostIn(
+                source=f"Bluesky SP ({created_at[:10]})",
+                text=text[:1000],
+                author_name=(display_name or handle or "Cliente Bluesky")[:80],
+                author_url=post_url[:300],
+                language=detected_lang,
+            )
+            res = ingest_raw_post(db, raw_post)
+            if res["inserted"]:
+                inserted_ids.append(res["id"])
+
+    return inserted_ids
+
 
 

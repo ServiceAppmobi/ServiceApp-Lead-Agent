@@ -304,12 +304,14 @@ def api_run_cycle(
     load_demo: bool = Query(default=True, description="Załaduj paczkę testową 9 wpisów z São Paulo"),
     crawl_reddit: bool = Query(default=False, description="Pobierz aktualne wpisy z r/saopaulo"),
     crawl_free_web: bool = Query(default=False, description="Uruchom darmowy własny crawler dla 5 zawodów w SP"),
+    crawl_bluesky: bool = Query(default=False, description="Przeszukaj publiczne posty Bluesky dla São Paulo"),
 ) -> Dict[str, Any]:
     return run_full_cycle(
         db,
         load_demo=load_demo,
         crawl_reddit=crawl_reddit,
         crawl_free_web=crawl_free_web,
+        crawl_bluesky=crawl_bluesky,
     )
 
 
