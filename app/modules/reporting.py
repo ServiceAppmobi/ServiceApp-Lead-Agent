@@ -102,44 +102,44 @@ def render_markdown_report(db: Database) -> str:
     l = m["leads"]
 
     lines = [
-        f"## 📊 Raport ServiceApp Lead Agent — São Paulo ({m['mode']})",
-        f"_Wygenerowano: {m['generated_at_utc']}_",
+        f"## 📊 ServiceApp Lead Agent Report — São Paulo ({m['mode']})",
+        f"_Generated: {m['generated_at_utc']}_",
         "",
-        "### Podsumowanie ogólne",
-        "| Metryka | Wynik |",
+        "### Overview",
+        "| Metric | Value |",
         "|---|---:|",
-        f"| Przeskanowane wpisy (`raw_posts`) | **{m['raw_total']}** |",
-        f"| Zatwierdzone leady (5 zawodów) | **{l['approved']}** (odrzucone: {l['rejected']}) |",
-        f"| Usługodawcy w bazie SP | **{m['providers_total']}** |",
-        f"| **Wysłane oferty (maile łącznie)** | **{e['total_sent']}** (Mail 1: {e['step1']}, Mail 2: {e['step2']}, Mail 3: {e['step3']}) |",
-        f"| Otwarcia maili | **{e['opened']}** |",
-        f"| Kliknięcia **KUP (Stripe)** | **{e['clicked_buy']}** |",
-        f"| Kliknięcia **POBIERZ SERVICEAPP** | **{e['clicked_download']}** |",
-        f"| **Opłacone leady (dostali dane klienta)** | **{l['sold']}** |",
-        f"| Szacowany przychód z leadów | **R$ {m['revenue_brl']:.2f}** |",
-        f"| Wypisania (LGPD) | {e['unsubscribed']} |",
+        f"| Raw posts scanned (`raw_posts`) | **{m['raw_total']}** |",
+        f"| Approved leads (12 Brazil clusters) | **{l['approved']}** (rejected: {l['rejected']}) |",
+        f"| Providers in SP database | **{m['providers_total']}** |",
+        f"| **Offers sent (total emails)** | **{e['total_sent']}** (Email 1: {e['step1']}, Email 2: {e['step2']}, Email 3: {e['step3']}) |",
+        f"| Email opens | **{e['opened']}** |",
+        f"| **BUY (Stripe)** clicks | **{e['clicked_buy']}** |",
+        f"| **DOWNLOAD SERVICEAPP** clicks | **{e['clicked_download']}** |",
+        f"| **Paid leads (unlocked client contact)** | **{l['sold']}** |",
+        f"| Estimated lead revenue | **R$ {m['revenue_brl']:.2f}** |",
+        f"| Unsubscribes (LGPD) | {e['unsubscribed']} |",
         "",
-        "### Wyniki wg zawodu (São Paulo)",
-        "| Zawód | Leady | Wysłane oferty | Opłacone (dostali dane) |",
+        "### Results by Service Category (São Paulo)",
+        "| Category | Leads | Offers Sent | Paid (Unlocked) |",
         "|---|---:|---:|---:|",
     ]
 
     if m["by_profession"]:
         for row in m["by_profession"]:
             cfg = PROFESSIONS.get(row["service_category"])
-            label = f"{cfg.label_pt} ({cfg.label_pl})" if cfg else row["service_category"]
+            label = cfg.label_pt if cfg else row["service_category"]
             lines.append(
                 f"| {label} | {row['leads_count']} | {row['emails_sent']} | **{row['sold_count']}** |"
             )
     else:
-        lines.append("| _Brak jeszcze zatwierdzonych leadów_ | 0 | 0 | 0 |")
+        lines.append("| _No approved leads yet_ | 0 | 0 | 0 |")
 
     if m["ab_test"]:
         lines.extend(
             [
                 "",
-                "### Test A/B/C tematów (Mail 1)",
-                "| Wersja | Wysłane | Otwarte | Klik KUP | Klik POBIERZ |",
+                "### Subject Line A/B/C Test (Email 1)",
+                "| Version | Sent | Opened | Buy Clicks | Download Clicks |",
                 "|---|---:|---:|---:|---:|",
             ]
         )
@@ -152,8 +152,8 @@ def render_markdown_report(db: Database) -> str:
         lines.extend(
             [
                 "",
-                "### Ostatnio opłacone zlecenia (odblokowane dane)",
-                "| Lead ID | Zawód | Dzielnica | Klient | Kupujący (Provider ID) |",
+                "### Recently Paid Leads (Contact Unlocked)",
+                "| Lead ID | Category | Neighborhood | Client | Buyer (Provider ID) |",
                 "|---|---|---|---|---|",
             ]
         )
@@ -195,7 +195,7 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
             prof_name = cfg.label_pt if cfg else item["service_category"]
             loc = item["neighborhood"] or item["city"]
             link_part = (
-                f' &bull; <a href="{item["author_url"]}" style="color:#1E7AFF;">źródło</a>'
+                f' &bull; <a href="{item["author_url"]}" style="color:#1E7AFF;">source</a>'
                 if item.get("author_url")
                 else ""
             )
@@ -207,33 +207,33 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
                 f'</tr>'
             )
         leads_list_html = f"""
-        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Ostatnio znalezione leady w São Paulo</h3>
+        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Latest Leads Found in São Paulo</h3>
         <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
           {rows_html}
         </table>"""
 
     subject = (
-        f"[Raport SP] Leady: {l['approved']} | Wysłane oferty: {e['total_sent']} | "
-        f"Opłacone: {l['sold']}"
+        f"[SP Daily Report] Leads: {l['approved']} | Offers Sent: {e['total_sent']} | "
+        f"Paid: {l['sold']}"
     )
     html = f"""<!DOCTYPE html>
-<html lang="pl">
+<html lang="en">
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5FA;padding:20px;color:#0F1B2D;">
   <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;padding:24px;border:1px solid #DCE8F7;">
     <div style="margin-bottom:14px;">{_brand_logo_html(size=18)}</div>
-    <h2 style="margin:0 0 6px;color:#1E7AFF;">Raport dzienny — ServiceApp Lead Agent (São Paulo)</h2>
-    <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Tryb: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
+    <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent (São Paulo)</h2>
+    <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Mode: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Znalezione wpisy (łącznie)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Zatwierdzone leady (odrzucone: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Wysłane oferty (maile łącznie)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Otwarcia maili</td><td align="right"><strong>{e['opened']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Kliknięcia KUP (Stripe)</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Kliknięcia POBIERZ SERVICEAPP</td><td align="right"><strong>{e['clicked_download']}</strong></td></tr>
-      <tr style="background:#EAF3FF;"><td><strong>Opłacone leady (dostali dane klienta)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found (Total)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Approved Leads (rejected: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Offers Sent (Total Emails)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Email Opens</td><td align="right"><strong>{e['opened']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>BUY (Stripe) Clicks</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>DOWNLOAD SERVICEAPP Clicks</td><td align="right"><strong>{e['clicked_download']}</strong></td></tr>
+      <tr style="background:#EAF3FF;"><td><strong>Paid Leads (Unlocked Client Contact)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
     </table>
     {leads_list_html}
-    <p style="margin:18px 0 0;font-size:12px;color:#6B7A90;">Pełna tabela (rozbicie na 5 zawodów + test A/B) znajduje się w zakładce <strong>Actions</strong> na GitHubie.</p>
+    <p style="margin:18px 0 0;font-size:12px;color:#6B7A90;">Full breakdown by service category &amp; A/B subject test is available in the <strong>Actions</strong> tab on GitHub.</p>
   </div>
 </body>
 </html>"""

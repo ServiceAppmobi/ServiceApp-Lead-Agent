@@ -248,8 +248,8 @@ def test_markdown_report_contains_sent_and_sold_counts() -> None:
     )
 
     md = render_markdown_report(db)
-    assert "Wysłane oferty (maile łącznie)" in md
-    assert "Opłacone leady (dostali dane klienta)" in md
+    assert "Offers sent (total emails)" in md
+    assert "Paid leads (unlocked client contact)" in md
     assert first_lead["lead_id"] in md
 
 
