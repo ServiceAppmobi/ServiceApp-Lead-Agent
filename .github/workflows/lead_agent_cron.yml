@@ -1,0 +1,36 @@
+name: ServiceApp Lead Agent (São Paulo 24/7)
+
+on:
+  schedule:
+    # Uruchamiany co 30 minut 24/7 (darmowy cron na GitHub Actions)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+jobs:
+  run-lead-agent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run 5-module São Paulo pipeline + followups
+        env:
+          DRY_RUN: ${{ secrets.DRY_RUN || 'true' }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          EMAIL_PROVIDER: ${{ secrets.EMAIL_PROVIDER || 'resend' }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          AWS_PROVIDERS_API_URL: ${{ secrets.AWS_PROVIDERS_API_URL }}
+          AWS_PROVIDERS_API_KEY: ${{ secrets.AWS_PROVIDERS_API_KEY }}
+          TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
+          TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
+          ENFORCE_SEND_HOURS: "true"
+        run: python run_agent.py --sync-aws --free-web --reddit --followups

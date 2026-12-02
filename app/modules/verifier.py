@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Tuple
+
+from app.config import PROFESSIONS, settings
+from app.database import Database
+
+
+def _current_sao_paulo_hour() -> int:
+    # São Paulo (BRT) jest stale UTC-3 (Brazylia nie stosuje obecnie czasu letniego)
+    sp_now = datetime.now(timezone.utc) - timedelta(hours=3)
+    return sp_now.hour
+
+
+def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Moduł 4: VERIFIER (poziom leada)
+    Sprawdza:
+    1. Czy lead nie jest spamem i ma intencję zakupową.
+    2. Czy kategoria należy do 5 obsługiwanych zawodów.
+    3. Czy lead jest kompletny (has_location=1, confidence > 0.8).
+    4. Czy wartość ma sens ekonomiczny (estimated_value_brl >= MIN_ESTIMATED_VALUE_BRL).
+    5. Czy nie jest duplikatem w ostatnich 7 dniach (ten sam author_url + service_category).
+    """
+    if lead.get("is_spam"):
+        return False, "spam_detected"
+
+    if not lead.get("is_buy_intent"):
+        return False, "no_buy_intent"
+
+    if lead.get("service_category") not in PROFESSIONS:
+        return False, f"unsupported_category:{lead.get('service_category')}"
+
+    if not lead.get("has_location"):
+        return False, "missing_location"
+
+    if float(lead.get("confidence", 0.0)) <= 0.8:
+        return False, f"low_confidence:{lead.get('confidence')}"
+
+    if int(lead.get("estimated_value_brl", 0)) < settings.min_estimated_value_brl:
+        return False, f"value_too_low:R${lead.get('estimated_value_brl')}<R${settings.min_estimated_value_brl}"
+
+    # Duplikat z ostatnich 7 dni
+    author_url = (lead.get("author_url") or "").strip()
+    if author_url:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        dup = db.fetch_one(
+            """
+            SELECT lead_id FROM leads
+            WHERE author_url = ?
+              AND service_category = ?
+              AND lead_id != ?
+              AND created_at >= ?
+              AND status IN ('ready_to_send', 'sent', 'sold')
+            LIMIT 1
+            """,
+            (author_url, lead["service_category"], lead["lead_id"], cutoff),
+        )
+        if dup:
+            return False, f"duplicate_7d:{dup['lead_id']}"
+
+    return True, "ok"
+
+
+def verify_provider_can_receive(db: Database, provider: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Moduł 4: VERIFIER (poziom usługodawcy & wysyłki)
+    Sprawdza:
+    1. Czy usługodawca nie wypisał się (LGPD / RODO).
+    2. Czy nie dostał już dzisiaj maila (max 1 mail/dzień na usługodawcę).
+    3. Czy nie przekroczono dziennego limitu domeny (MAX_DAILY_EMAILS).
+    4. Czy jesteśmy w oknie 8:00 - 20:00 czasu São Paulo (jeśli ENFORCE_SEND_HOURS=true).
+    """
+    email = provider["email"].lower().strip()
+
+    unsub = db.fetch_one("SELECT email FROM unsubscribed WHERE email = ?", (email,))
+    if unsub:
+        return False, "provider_unsubscribed"
+
+    day_ago = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+
+    sent_to_provider = db.fetch_one(
+        """
+        SELECT COUNT(*) as cnt FROM sent_emails
+        WHERE provider_id = ? AND sent_at >= ?
+        """,
+        (provider["provider_id"], day_ago),
+    )
+    if sent_to_provider and sent_to_provider["cnt"] >= 1:
+        return False, "provider_daily_limit_reached"
+
+    total_today = db.fetch_one(
+        "SELECT COUNT(*) as cnt FROM sent_emails WHERE sent_at >= ?",
+        (day_ago,),
+    )
+    if total_today and total_today["cnt"] >= settings.max_daily_emails:
+        return False, "global_daily_limit_reached"
+
+    if settings.enforce_send_hours:
+        hour = _current_sao_paulo_hour()
+        if not (8 <= hour < 20):
+            return False, f"outside_local_send_window_sp:{hour}h"
+
+    return True, "ok"

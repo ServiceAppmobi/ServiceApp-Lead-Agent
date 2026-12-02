@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List
+
+from app.database import Database
+from app.modules.cleaner import clean_unprocessed_posts
+from app.modules.crawler import (
+    crawl_demo_sao_paulo_batch,
+    crawl_free_web_saopaulo,
+    crawl_public_reddit_saopaulo,
+    seed_sao_paulo_providers,
+)
+from app.modules.matcher import match_providers_for_lead
+from app.modules.sender import send_lead_email
+from app.modules.twilio_notifier import send_twilio_alert
+from app.modules.verifier import verify_lead, verify_provider_can_receive
+
+
+def run_full_cycle(
+    db: Database,
+    load_demo: bool = False,
+    crawl_reddit: bool = False,
+    crawl_free_web: bool = False,
+    ensure_seed_providers: bool = True,
+) -> Dict[str, Any]:
+    """
+    Uruchamia kompletny przepływ 5 modułów:
+    [1. CRAWLER] -> [2. CLEANER / AI] -> [3. MATCHER] -> [4. VERIFIER] -> [5. SENDER]
+    """
+    summary: Dict[str, Any] = {
+        "providers_seeded": 0,
+        "crawled_raw_posts": 0,
+        "cleaned_leads": 0,
+        "approved_leads": 0,
+        "rejected_leads": [],
+        "emails_sent": [],
+        "twilio_alerts": [],
+        "skipped_providers": [],
+    }
+
+    if ensure_seed_providers:
+        existing_provs = db.fetch_one("SELECT COUNT(*) as cnt FROM providers")
+        if not existing_provs or existing_provs["cnt"] == 0:
+            summary["providers_seeded"] = seed_sao_paulo_providers(db)
+
+    # 1. CRAWLER
+    crawled_ids: List[str] = []
+    if load_demo:
+        crawled_ids.extend(crawl_demo_sao_paulo_batch(db))
+    if crawl_reddit:
+        crawled_ids.extend(crawl_public_reddit_saopaulo(db))
+    if crawl_free_web:
+        crawled_ids.extend(crawl_free_web_saopaulo(db))
+    summary["crawled_raw_posts"] = len(crawled_ids)
+
+    # 2. CLEANER / AI
+    cleaned_leads = clean_unprocessed_posts(db)
+    summary["cleaned_leads"] = len(cleaned_leads)
+
+    # Przetwarzamy wszystkie leady o statusie 'new'
+    pending_leads = db.fetch_all("SELECT * FROM leads WHERE status = 'new' ORDER BY created_at ASC")
+
+    for lead in pending_leads:
+        # 4a. VERIFIER (poziom leada)
+        ok_lead, reason = verify_lead(db, lead)
+        if not ok_lead:
+            db.execute(
+                "UPDATE leads SET status = 'rejected', reject_reason = ? WHERE lead_id = ?",
+                (reason, lead["lead_id"]),
+            )
+            summary["rejected_leads"].append(
+                {
+                    "lead_id": lead["lead_id"],
+                    "category": lead["service_category"],
+                    "reason": reason,
+                    "detail": lead["service_detail"][:80],
+                }
+            )
+            continue
+
+        db.execute("UPDATE leads SET status = 'ready_to_send' WHERE lead_id = ?", (lead["lead_id"],))
+        summary["approved_leads"] += 1
+
+        # 3. MATCHER (max 3 najbliższych usługodawców)
+        matched = match_providers_for_lead(db, lead)
+        sent_for_lead = 0
+
+        for prov in matched:
+            # 4b. VERIFIER (poziom usługodawcy: wypisani, limit 1/dzień, okno czasowe)
+            ok_prov, prov_reason = verify_provider_can_receive(db, prov)
+            if not ok_prov:
+                summary["skipped_providers"].append(
+                    {
+                        "lead_id": lead["lead_id"],
+                        "provider_id": prov["provider_id"],
+                        "reason": prov_reason,
+                    }
+                )
+                continue
+
+            # 5. SENDER (Mail 1 - Dzień 0 + opcjonalny SMS/WhatsApp Twilio)
+            sent = send_lead_email(
+                db=db,
+                lead=lead,
+                provider=prov,
+                distance_km=prov["distance_km"],
+                step=1,
+            )
+            summary["emails_sent"].append(sent)
+            if prov.get("phone"):
+                alert = send_twilio_alert(prov["phone"], lead, prov["distance_km"], channel="sms")
+                summary["twilio_alerts"].append(alert)
+            sent_for_lead += 1
+
+        if sent_for_lead > 0:
+            db.execute("UPDATE leads SET status = 'sent' WHERE lead_id = ?", (lead["lead_id"],))
+
+    return summary
+
+
+def run_followup_sequence(db: Database, force_test: bool = False) -> Dict[str, Any]:
+    """
+    Automatyzacja sekwencji 3 maili:
+    - Mail 2 (Dzień 1, +24h): TYLKO jeśli nie kliknął KUP ani POBIERZ i lead nie jest sprzedany.
+    - Mail 3 (Dzień 3, +72h): TYLKO jeśli nie kliknął po Mailu 2.
+    Ustaw force_test=True, aby zasymulować upływ czasu podczas testów.
+    """
+    now = datetime.now(timezone.utc)
+    sent_followups: List[Dict[str, Any]] = []
+
+    # Najpierw Krok 2 -> Krok 3 (+48h po kroku 2 = Dzień 3),
+    # aby świeżo wysłany Krok 2 nigdy nie wywołał Kroku 3 w tym samym cyklu.
+    step2_rows = db.fetch_all(
+        """
+        SELECT se.*, l.service_category
+        FROM sent_emails se
+        JOIN leads l ON l.lead_id = se.lead_id
+        WHERE se.sequence_step = 2
+          AND se.clicked_buy = 0
+          AND se.clicked_download = 0
+          AND se.unsubscribed = 0
+          AND NOT EXISTS (
+              SELECT 1 FROM sent_emails se3
+              WHERE se3.lead_id = se.lead_id
+                AND se3.provider_id = se.provider_id
+                AND se3.sequence_step = 3
+          )
+        """
+    )
+
+    for row in step2_rows:
+        sent_at = datetime.fromisoformat(row["sent_at"])
+        if not force_test and (now - sent_at) < timedelta(hours=48):
+            continue
+
+        lead = db.fetch_one("SELECT * FROM leads WHERE lead_id = ?", (row["lead_id"],))
+        provider = db.fetch_one("SELECT * FROM providers WHERE provider_id = ?", (row["provider_id"],))
+        if not lead or not provider:
+            continue
+
+        unsub = db.fetch_one("SELECT email FROM unsubscribed WHERE email = ?", (provider["email"].lower(),))
+        if unsub:
+            continue
+
+        week_ago = (now - timedelta(days=7)).isoformat()
+        cnt_row = db.fetch_one(
+            "SELECT COUNT(*) as cnt FROM leads WHERE service_category = ? AND created_at >= ? AND status != 'rejected'",
+            (lead["service_category"], week_ago),
+        )
+        weekly_count = max(3, int(cnt_row["cnt"]) if cnt_row else 3)
+
+        sent = send_lead_email(
+            db=db,
+            lead=lead,
+            provider=provider,
+            distance_km=float(row.get("distance_km") or 2.0),
+            step=3,
+            weekly_count=weekly_count,
+        )
+        sent_followups.append(sent)
+
+    # Następnie Krok 1 -> Krok 2 (+24h)
+    step1_rows = db.fetch_all(
+        """
+        SELECT se.*, l.status as lead_status
+        FROM sent_emails se
+        JOIN leads l ON l.lead_id = se.lead_id
+        WHERE se.sequence_step = 1
+          AND se.clicked_buy = 0
+          AND se.clicked_download = 0
+          AND se.unsubscribed = 0
+          AND l.status != 'sold'
+          AND NOT EXISTS (
+              SELECT 1 FROM sent_emails se2
+              WHERE se2.lead_id = se.lead_id
+                AND se2.provider_id = se.provider_id
+                AND se2.sequence_step = 2
+          )
+        """
+    )
+
+    for row in step1_rows:
+        sent_at = datetime.fromisoformat(row["sent_at"])
+        if not force_test and (now - sent_at) < timedelta(hours=24):
+            continue
+
+        lead = db.fetch_one("SELECT * FROM leads WHERE lead_id = ?", (row["lead_id"],))
+        provider = db.fetch_one("SELECT * FROM providers WHERE provider_id = ?", (row["provider_id"],))
+        if not lead or not provider:
+            continue
+
+        unsub = db.fetch_one("SELECT email FROM unsubscribed WHERE email = ?", (provider["email"].lower(),))
+        if unsub:
+            continue
+
+        sent = send_lead_email(
+            db=db,
+            lead=lead,
+            provider=provider,
+            distance_km=float(row.get("distance_km") or 2.0),
+            step=2,
+        )
+        sent_followups.append(sent)
+
+    return {"followups_sent": len(sent_followups), "items": sent_followups}

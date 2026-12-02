@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import os
+import tempfile
+
+from app.database import Database
+from app.modules.crawler import seed_sao_paulo_providers
+from app.modules.matcher import match_providers_for_lead
+from app.pipeline import run_followup_sequence, run_full_cycle
+
+
+def _make_temp_db() -> Database:
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    return Database(db_path=path)
+
+
+def test_full_sao_paulo_5_professions_pipeline() -> None:
+    db = _make_temp_db()
+    result = run_full_cycle(db, load_demo=True, crawl_reddit=False)
+
+    assert result["providers_seeded"] == 15
+    assert result["crawled_raw_posts"] == 9
+    assert result["cleaned_leads"] == 9
+
+    # Z 9 wpisów: 6 poprawnych (5 zawodów + expat EN), 3 odrzucone (duplikat, spam, R$ 40)
+    assert result["approved_leads"] == 6
+    assert len(result["rejected_leads"]) == 3
+
+    reject_reasons = [r["reason"] for r in result["rejected_leads"]]
+    assert any(r.startswith("duplicate_7d:") for r in reject_reasons)
+    assert any(r == "spam_detected" for r in reject_reasons)
+    assert any(r.startswith("value_too_low:") for r in reject_reasons)
+
+    # Każdy z 5 zawodów dostał co najmniej 1 maila, a drugi lead elektryka tego samego dnia
+    # został ograniczony przez limit max 1 mail/dzień na usługodawcę
+    assert len(result["emails_sent"]) >= 12
+    assert any(s["reason"] == "provider_daily_limit_reached" for s in result["skipped_providers"])
+
+    # Sprawdź, że wszystkie maile zawierają link do mobile.serviceapp.mobi (przez tracker) i stopkę wypisania
+    emails = db.fetch_all("SELECT * FROM sent_emails")
+    assert len(emails) == len(result["emails_sent"])
+    for e in emails:
+        assert "/track/click/" in e["html_body"]
+        assert "/unsubscribe/" in e["html_body"]
+        assert "BAIXAR SERVICEAPP" in e["html_body"]
+        assert "COMPRAR DADOS DE CONTATO" in e["html_body"]
+
+
+def test_english_expat_language_priority() -> None:
+    db = _make_temp_db()
+    seed_sao_paulo_providers(db)
+    fake_en_lead = {
+        "lead_id": "lead_en_test",
+        "service_category": "eletricista",
+        "city": "São Paulo",
+        "lat": -23.5847,
+        "lng": -46.6784,
+        "language": "en",
+    }
+    matched = match_providers_for_lead(db, fake_en_lead)
+    assert len(matched) == 3
+    # Pierwszy dopasowany elektryk musi znać angielski (Rafael Costa)
+    assert "en" in matched[0]["languages_list"]
+    assert matched[0]["provider_id"] == "prov_sp_ele_01"
+
+
+def test_3_email_followup_sequence_stops_on_click() -> None:
+    db = _make_temp_db()
+    run_full_cycle(db, load_demo=True, crawl_reddit=False)
+
+    step1 = db.fetch_all("SELECT * FROM sent_emails WHERE sequence_step = 1")
+    assert len(step1) > 0
+
+    # Symulujemy, że pierwszy usługodawca kliknął POBIERZ SERVICEAPP
+    clicked_email_id = step1[0]["email_id"]
+    clicked_provider_id = step1[0]["provider_id"]
+    db.execute("UPDATE sent_emails SET clicked_download = 1 WHERE email_id = ?", (clicked_email_id,))
+
+    # Wymuszamy follow-up (Step 2)
+    f2 = run_followup_sequence(db, force_test=True)
+    assert f2["followups_sent"] == len(step1) - 1
+    assert all(item["provider_id"] != clicked_provider_id for item in f2["items"])
+
+    # Wymuszamy follow-up (Step 3)
+    f3 = run_followup_sequence(db, force_test=True)
+    assert f3["followups_sent"] == len(step1) - 1
+    assert all(item["sequence_step"] == 3 for item in f3["items"])
+
+    # Po Step 3 koniec sekwencji — kolejne wywołanie nic nie wysyła
+    f4 = run_followup_sequence(db, force_test=True)
+    assert f4["followups_sent"] == 0
+
+
+def test_fastapi_routes_redirect_to_mobile_serviceapp_and_checkout() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+
+    r_cycle = client.post("/api/run-cycle?load_demo=true")
+    assert r_cycle.status_code == 200
+    data = r_cycle.json()
+    assert len(data["emails_sent"]) >= 12
+
+    first_email = data["emails_sent"][0]
+    email_id = first_email["email_id"]
+    lead_id = first_email["lead_id"]
+
+    # 1. Klik POBIERZ przekierowuje prosto na https://mobile.serviceapp.mobi?ref=lead_id
+    r_dl = client.get(f"/track/click/{email_id}?target=download", follow_redirects=False)
+    assert r_dl.status_code == 302
+    assert r_dl.headers["location"].startswith(f"https://mobile.serviceapp.mobi?ref={lead_id}")
+
+    # 2. Teaser /lead/{id}/buy NIE pokazuje telefonu przed płatnością
+    r_teaser = client.get(f"/lead/{lead_id}/buy")
+    assert r_teaser.status_code == 200
+    assert "+55 11 99" not in r_teaser.text
+
+    # 3. Po checkout (DRY_RUN) telefon klienta zostaje odblokowany
+    r_paid = client.post(f"/lead/{lead_id}/checkout")
+    assert r_paid.status_code == 200
+    assert "+55 11 99" in r_paid.text
+
+
+def test_stripe_webhook_hmac_and_email_extractor() -> None:
+    import hashlib
+    import hmac
+    import json
+    import time
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import settings
+    from app.modules.provider_discovery import extract_public_email_from_html
+
+    # 1. Test darmowego wyciągania publicznego maila ze strony firmy
+    sample_html = '<a href="mailto:contato@hidraulicapaulista.com.br">Contato</a>'
+    assert extract_public_email_from_html(sample_html) == "contato@hidraulicapaulista.com.br"
+    assert extract_public_email_from_html("noise@sentry.io logo@example.com") is None
+
+    # 2. Test webhooka Stripe z podpisem HMAC-SHA256
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+    cycle = client.post("/api/run-cycle?load_demo=true").json()
+    lead_id = cycle["emails_sent"][0]["lead_id"]
+
+    secret = "whsec_test_secret_sp"
+    prev_secret = settings.stripe_webhook_secret
+    settings.stripe_webhook_secret = secret
+    try:
+        payload = json.dumps(
+            {
+                "type": "checkout.session.completed",
+                "data": {
+                    "object": {
+                        "id": "cs_test_123",
+                        "metadata": {"lead_id": lead_id, "provider_id": "prov_sp_enc_01"},
+                    }
+                },
+            }
+        ).encode("utf-8")
+        ts = str(int(time.time()))
+        sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + payload, hashlib.sha256).hexdigest()
+
+        # Zły podpis -> 400
+        r_bad = client.post("/api/webhooks/stripe", content=payload, headers={"stripe-signature": f"t={ts},v1=bad"})
+        assert r_bad.status_code == 400
+
+        # Poprawny podpis -> 200 i lead staje się 'sold'
+        r_ok = client.post("/api/webhooks/stripe", content=payload, headers={"stripe-signature": f"t={ts},v1={sig}"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["status"] == "sold"
+        lead_row = main_mod.db.fetch_one("SELECT status FROM leads WHERE lead_id = ?", (lead_id,))
+        assert lead_row["status"] == "sold"
+    finally:
+        settings.stripe_webhook_secret = prev_secret
+
+

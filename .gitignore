@@ -1,0 +1,17 @@
+# Secrets & local config (NEVER commit)
+.env
+*.env.local
+
+# Python virtualenv & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local SQLite database
+*.db
+*.sqlite3
+
+# macOS
+.DS_Store

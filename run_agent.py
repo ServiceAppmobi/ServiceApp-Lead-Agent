@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+import argparse
+import json
+
+from app.database import Database
+from app.modules.aws_sync import sync_providers_from_aws_webservice
+from app.pipeline import run_followup_sequence, run_full_cycle
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="ServiceApp Lead Agent — standalone runner (AWS cron / GitHub Actions)."
+    )
+    parser.add_argument("--demo", action="store_true", help="Załaduj paczkę testową São Paulo")
+    parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
+    parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
+    parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
+    parser.add_argument("--followups", action="store_true", help="Wyślij zaległe Mail 2 (+24h) i Mail 3 (+72h)")
+    args = parser.parse_args()
+
+    db = Database()
+    report = {}
+
+    if args.sync_aws:
+        report["aws_sync"] = sync_providers_from_aws_webservice(db)
+
+    report["cycle"] = run_full_cycle(
+        db,
+        load_demo=args.demo,
+        crawl_reddit=args.reddit,
+        crawl_free_web=args.free_web,
+    )
+
+    if args.followups:
+        report["followups"] = run_followup_sequence(db, force_test=False)
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

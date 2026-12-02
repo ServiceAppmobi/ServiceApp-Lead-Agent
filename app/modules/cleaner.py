@@ -1,0 +1,248 @@
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
+from app.database import Database, utc_now_iso
+from app.models import CleanedLeadSchema
+
+CLEANER_SYSTEM_PROMPT = """Você é um agente de IA da ServiceApp que transforma postagens de redes sociais/classificados ("Procuro / Preciso / Alguém indica / Looking for") em pedidos de serviço estruturados em JSON para São Paulo, Brasil.
+
+Regras rigorosas:
+1. Retorne APENAS JSON válido seguindo exatamente o schema.
+2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "outro".
+3. Se o post for propaganda de alguém OFERECENDO serviço (ex: "faço serviços", "promoção", "orçamento grátis"), marque is_spam=true e is_buy_intent=false.
+4. Estime estimated_value_brl em Reais (BRL) de forma realista para São Paulo. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
+5. Extraia o bairro de São Paulo em neighborhood se estiver no texto (ex: Pinheiros, Moema, Itaim Bibi, Jardins, Vila Mariana, Vila Madalena, Paulista, Tatuapé, Santana, Mooca, etc.).
+"""
+
+
+def _resolve_coordinates(neighborhood: str) -> Tuple[float, float]:
+    if neighborhood:
+        low = neighborhood.lower()
+        for name, coords in SAO_PAULO_NEIGHBORHOODS.items():
+            if name.lower() in low or low in name.lower():
+                return coords
+    return SAO_PAULO_NEIGHBORHOODS["Centro"]
+
+
+def _clean_with_gemini(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Optional[str]]:
+    if not settings.gemini_api_key:
+        return None, "heuristic_fallback", "GEMINI_API_KEY nie jest ustawiony w .env"
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=settings.gemini_api_key)
+        schema = CleanedLeadSchema.model_json_schema()
+
+        if hasattr(client, "interactions"):
+            interaction = client.interactions.create(
+                model=settings.gemini_model,
+                system_instruction=CLEANER_SYSTEM_PROMPT,
+                input=f'Postagem: "{raw_text}"',
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+                store=False,
+            )
+            text = (interaction.output_text or "").strip()
+            engine = "gemini_interactions"
+        else:
+            from google.genai import types
+
+            resp = client.models.generate_content(
+                model=settings.gemini_model,
+                contents=f'Postagem: "{raw_text}"',
+                config=types.GenerateContentConfig(
+                    system_instruction=CLEANER_SYSTEM_PROMPT,
+                    response_mime_type="application/json",
+                    response_schema=CleanedLeadSchema,
+                ),
+            )
+            text = (resp.text or "").strip()
+            engine = "gemini_generate_content"
+
+        if not text:
+            return None, "heuristic_fallback", "Gemini zwróciło pustą odpowiedź"
+        return CleanedLeadSchema.model_validate_json(text), engine, None
+    except Exception as exc:
+        return None, "heuristic_fallback", f"{type(exc).__name__}: {exc}"
+
+
+def test_clean_single_text(raw_text: str, hint_language: str = "pt") -> Dict[str, Any]:
+    """Funkcja diagnostyczna do testowania samego modułu Cleaner AI (Gemini vs fallback)."""
+    cleaned, engine, error = _clean_with_gemini(raw_text)
+    if cleaned is None:
+        cleaned = _clean_with_heuristic(raw_text, hint_language)
+    return {
+        "engine": engine,
+        "model": settings.gemini_model,
+        "gemini_key_configured": bool(settings.gemini_api_key),
+        "error": error,
+        "result": cleaned.model_dump(),
+    }
+
+
+def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLeadSchema:
+    """
+    Deterministic PT-BR / EN / PL / ES fallback do testów offline (gdy GEMINI_API_KEY nie jest ustawiony).
+    """
+    low = raw_text.lower()
+
+    # 1. Wykrycie spamu / oferty wykonawcy zamiast klienta
+    spam_markers = (
+        "promoção",
+        "promocao",
+        "faço serviços",
+        "faco servicos",
+        "orçamento grátis",
+        "orcamento gratis",
+        "ofereço serviços",
+        "trabalho como",
+    )
+    is_spam = any(m in low for m in spam_markers)
+
+    # 2. Wykrycie kategorii z 5 zawodów
+    category = "outro"
+    best_hits = 0
+    for slug, cfg in PROFESSIONS.items():
+        hits = sum(1 for kw in cfg.keywords_pt if kw in low)
+        # Obsługa angielskich słów kluczowych dla expatów
+        if slug == "eletricista" and any(w in low for w in ("electrician", "rewire", "outlets", "lights")):
+            hits += 2
+        if slug == "encanador" and any(w in low for w in ("plumber", "leak", "faucet", "pipe")):
+            hits += 2
+        if slug == "ar_condicionado" and any(w in low for w in ("air conditioning", "hvac", "ac unit")):
+            hits += 2
+        if slug == "chaveiro" and any(w in low for w in ("locksmith", "locked out", "door lock")):
+            hits += 2
+        if slug == "marido_de_aluguel" and any(w in low for w in ("handyman", "mount tv", "shelves")):
+            hits += 2
+        if hits > best_hits:
+            best_hits = hits
+            category = slug
+
+    # 3. Wykrycie dzielnicy (bairro) i miasta
+    neighborhood = ""
+    for name in SAO_PAULO_NEIGHBORHOODS:
+        if name.lower() in low:
+            neighborhood = name
+            break
+
+    has_sp = ("são paulo" in low or "sao paulo" in low or bool(neighborhood))
+    city = "São Paulo" if has_sp else ""
+
+    # 4. Wykrycie pilności
+    if any(w in low for w in ("urgente", "urgently", "hoje", "24h", "agora", "pilnie")):
+        urgency = "urgente"
+    elif any(w in low for w in ("amanhã", "amanha", "tomorrow")):
+        urgency = "hoje"
+    else:
+        urgency = "esta_semana"
+
+    # 5. Wykrycie języka
+    if any(w in low for w in ("looking for", "need an", "urgently", "electrician", "plumber")):
+        language = "en"
+    elif any(w in low for w in ("szukam", "pilnie", "hydraulik")):
+        language = "pl"
+    else:
+        language = hint_language or "pt"
+
+    # 6. Szacowana wartość w BRL (sprawdź najpierw jawną kwotę R$ XX)
+    explicit_price = re.search(r"r\$\s*(\d{2,5})", low)
+    if explicit_price:
+        estimated_brl = int(explicit_price.group(1))
+    elif category in PROFESSIONS:
+        estimated_brl = PROFESSIONS[category].default_value_brl
+        if "dois" in low or "2 " in low or "digital" in low:
+            estimated_brl = int(estimated_brl * 1.4)
+        if "lâmpada" in low or "lampada" in low:
+            estimated_brl = 80
+    else:
+        estimated_brl = 100
+
+    # 7. Zwięzły opis usługi
+    detail = raw_text.strip()
+    if len(detail) > 140:
+        detail = detail[:137].rstrip() + "..."
+
+    is_buy_intent = (not is_spam) and (category != "outro")
+    confidence = 0.93 if (is_buy_intent and has_sp) else (0.20 if is_spam else 0.55)
+
+    return CleanedLeadSchema(
+        service_category=category,  # type: ignore[arg-type]
+        service_detail=detail,
+        city=city or settings.default_city,
+        neighborhood=neighborhood,
+        country=settings.default_country,
+        urgency=urgency,  # type: ignore[arg-type]
+        language=language,
+        has_location=has_sp,
+        has_contact=bool(re.search(r"\b\d{4,5}[-\s]?\d{4}\b", raw_text)),
+        is_spam=is_spam,
+        is_buy_intent=is_buy_intent,
+        estimated_value_brl=estimated_brl,
+        confidence=confidence,
+    )
+
+
+def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
+    """Przetwarza wszystkie nowe wpisy z raw_posts przez Gemini AI (lub fallback) i zapisuje do leads."""
+    raw_posts = db.fetch_all("SELECT * FROM raw_posts WHERE processed = 0 ORDER BY found_at ASC")
+    created_leads: List[Dict[str, Any]] = []
+
+    for post in raw_posts:
+        cleaned, engine, _err = _clean_with_gemini(post["text"])
+        if cleaned is None:
+            cleaned = _clean_with_heuristic(post["text"], post.get("language", "pt"))
+            engine = "heuristic_fallback"
+
+        lat, lng = _resolve_coordinates(cleaned.neighborhood)
+        lead_id = f"lead_{uuid.uuid4().hex[:8]}"
+
+        db.execute(
+            """
+            INSERT INTO leads (
+                lead_id, raw_post_id, service_category, service_detail, city, neighborhood,
+                country, lat, lng, urgency, language, has_location, has_contact,
+                is_spam, is_buy_intent, estimated_value_brl, confidence,
+                author_name, author_url, author_phone, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+            """,
+            (
+                lead_id,
+                post["id"],
+                cleaned.service_category,
+                cleaned.service_detail,
+                cleaned.city,
+                cleaned.neighborhood,
+                cleaned.country,
+                lat,
+                lng,
+                cleaned.urgency,
+                cleaned.language,
+                1 if cleaned.has_location else 0,
+                1 if (cleaned.has_contact or bool(post.get("author_phone"))) else 0,
+                1 if cleaned.is_spam else 0,
+                1 if cleaned.is_buy_intent else 0,
+                int(cleaned.estimated_value_brl),
+                float(cleaned.confidence),
+                post.get("author_name", "Cliente"),
+                post.get("author_url", ""),
+                post.get("author_phone", ""),
+                utc_now_iso(),
+            ),
+        )
+        db.execute("UPDATE raw_posts SET processed = 1 WHERE id = ?", (post["id"],))
+
+        lead_row = db.fetch_one("SELECT * FROM leads WHERE lead_id = ?", (lead_id,))
+        if lead_row:
+            lead_row["cleaner_engine"] = engine
+            created_leads.append(lead_row)
+
+    return created_leads

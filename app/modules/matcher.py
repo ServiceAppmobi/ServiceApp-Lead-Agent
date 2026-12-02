@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import json
+import math
+from typing import Any, Dict, List
+
+from app.config import settings
+from app.database import Database
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6371.0
+    dlat = math.radians(lat2 - lat1)
+    dlng = math.radians(lng2 - lng1)
+    a = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(math.radians(lat1))
+        * math.cos(math.radians(lat2))
+        * math.sin(dlng / 2) ** 2
+    )
+    return round(2 * r * math.asin(math.sqrt(a)), 1)
+
+
+def match_providers_for_lead(
+    db: Database,
+    lead: Dict[str, Any],
+    max_providers: int = None,
+    max_distance_km: float = None,
+) -> List[Dict[str, Any]]:
+    """
+    Moduł 3: MATCHER
+    1. service_category MUSI się zgadzać (1:1).
+    2. city MUSI się zgadzać + odległość <= max_distance_km (domyślnie 15 km).
+    3. Priorytet języka: najpierw usługodawcy znający język klienta (np. en/pl), potem lokalny (pt).
+    4. Strategia akwizycji: najpierw nowi usługodawcy (has_serviceapp=0), potem bliżsi geograficznie.
+    5. Max 3 usługodawców na 1 lead.
+    """
+    limit = max_providers or settings.max_providers_per_lead
+    radius = max_distance_km or settings.max_distance_km
+
+    candidates = db.fetch_all(
+        """
+        SELECT * FROM providers
+        WHERE LOWER(service_category) = LOWER(?)
+          AND LOWER(city) = LOWER(?)
+        """,
+        (lead["service_category"], lead["city"]),
+    )
+
+    lead_lat = float(lead.get("lat") or -23.5505)
+    lead_lng = float(lead.get("lng") or -46.6333)
+    lead_lang = (lead.get("language") or "pt").lower()
+
+    scored: List[Dict[str, Any]] = []
+    for prov in candidates:
+        dist = haversine_km(lead_lat, lead_lng, float(prov["lat"]), float(prov["lng"]))
+        if dist > radius:
+            continue
+
+        try:
+            langs = [str(l).lower() for l in json.loads(prov.get("languages") or '["pt"]')]
+        except Exception:
+            langs = ["pt"]
+
+        exact_lang = lead_lang in langs
+        local_lang = "pt" in langs
+        if not exact_lang and not local_lang:
+            continue
+
+        # Sort key:
+        # 1. exact language match first (0 before 1)
+        # 2. new providers without ServiceApp first (0 before 1) — główny cel akwizycji
+        # 3. closest distance in km
+        sort_key = (
+            0 if exact_lang else 1,
+            0 if not prov["has_serviceapp"] else 1,
+            dist,
+        )
+        enriched = dict(prov)
+        enriched["distance_km"] = dist
+        enriched["languages_list"] = langs
+        enriched["_sort_key"] = sort_key
+        scored.append(enriched)
+
+    scored.sort(key=lambda x: x["_sort_key"])
+    result = []
+    for item in scored[:limit]:
+        item.pop("_sort_key", None)
+        result.append(item)
+    return result
