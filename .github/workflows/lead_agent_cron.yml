@@ -48,6 +48,7 @@ jobs:
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
           STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
           STRIPE_PRODUCT_ID: ${{ secrets.STRIPE_PRODUCT_ID || 'prod_ScqCtPDg6FFrTI' }}
+          PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL || 'http://127.0.0.1:8000' }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
           ENFORCE_SEND_HOURS: "true"
           TEST_EMAIL: ${{ inputs.test_email }}
