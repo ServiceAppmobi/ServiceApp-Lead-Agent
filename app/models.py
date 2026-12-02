@@ -10,6 +10,13 @@ ProfessionSlug = Literal[
     "ar_condicionado",
     "chaveiro",
     "marido_de_aluguel",
+    "limpeza",
+    "pintura_reforma",
+    "automotivo",
+    "mudancas_frete",
+    "tecnologia_eletro",
+    "jardim_pets",
+    "eventos_pessoal",
     "outro",
 ]
 

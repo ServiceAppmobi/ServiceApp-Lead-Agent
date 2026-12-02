@@ -2,9 +2,10 @@ name: ServiceApp Lead Agent (São Paulo 24/7)
 
 on:
   schedule:
-    # Pilotaż małej skali (São Paulo): co 2 godziny w godz. 8:00-20:00 BRT (11:00-23:00 UTC)
-    # 7 przebiegów/dzień x 5 zawodów = ~1050 zapytań/mies. (w 100% w darmowych 5000 Google Search!)
-    - cron: "0 11-23/2 * * *"
+    # Pilotaż małej skali (São Paulo — wszystkie 12 klastrów usług ServiceApp):
+    # 4x dziennie (9:00, 12:00, 15:00, 18:00 BRT = 12:00, 15:00, 18:00, 21:00 UTC)
+    # 4 x 12 x 30 = ~1440 zapytań/mies. (w 100% w darmowych 5000 Google Search!)
+    - cron: "0 12,15,18,21 * * *"
   workflow_dispatch:
     inputs:
       test_email:
@@ -68,7 +69,7 @@ jobs:
           fi
           if [ -z "$TEST_EMAIL" ] || [ "$SEND_REPORT_NOW" = "true" ]; then
             HOUR_UTC=$(date -u +%H)
-            if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "23" ]; then
+            if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "21" ]; then
               python run_agent.py --sync-aws --gemini-search --followups --report-email "$REPORT_EMAIL"
             else
               python run_agent.py --sync-aws --gemini-search --followups

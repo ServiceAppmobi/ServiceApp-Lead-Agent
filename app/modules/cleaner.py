@@ -13,7 +13,7 @@ CLEANER_SYSTEM_PROMPT = """Você é um agente de IA da ServiceApp que transforma
 
 Regras rigorosas:
 1. Retorne APENAS JSON válido seguindo exatamente o schema.
-2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "outro".
+2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "limpeza", "pintura_reforma", "automotivo", "mudancas_frete", "tecnologia_eletro", "jardim_pets", "eventos_pessoal", "outro".
 3. Se o post for propaganda de alguém OFERECENDO serviço (ex: "faço serviços", "promoção", "orçamento grátis"), marque is_spam=true e is_buy_intent=false.
 4. Estime estimated_value_brl em Reais (BRL) de forma realista para São Paulo. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
 5. Extraia o bairro de São Paulo em neighborhood se estiver no texto (ex: Pinheiros, Moema, Itaim Bibi, Jardins, Vila Mariana, Vila Madalena, Paulista, Tatuapé, Santana, Mooca, etc.).
