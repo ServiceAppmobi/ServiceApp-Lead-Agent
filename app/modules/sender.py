@@ -242,7 +242,8 @@ def _dispatch_email(to_email: str, subject: str, html_body: str) -> str:
             },
             timeout=10.0,
         )
-        resp.raise_for_status()
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Resend API error {resp.status_code}: {resp.text}")
         return "resend"
 
     if settings.smtp_username and settings.smtp_password:

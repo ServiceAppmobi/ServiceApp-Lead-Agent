@@ -183,7 +183,7 @@ class Settings:
     smtp_password: str = os.getenv("SMTP_PASSWORD", "").strip()
     smtp_use_tls: bool = _env_bool("SMTP_USE_TLS", True)
     email_from: str = os.getenv(
-        "EMAIL_FROM", "ServiceApp - Novo Pedido <novo-pedido@serviceapp.mobi>"
+        "EMAIL_FROM", "ServiceApp <office@serviceapp.mobi>"
     )
     # Firmowe Twilio (SMS / WhatsApp)
     twilio_account_sid: str = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
