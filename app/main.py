@@ -143,6 +143,75 @@ def api_import_whatsapp_export(
     return {"import": imp, "pipeline": cycle}
 
 
+@app.get("/api/webhooks/facebook")
+def facebook_webhook_verify(
+    hub_mode: str = Query(default="", alias="hub.mode"),
+    hub_verify_token: str = Query(default="", alias="hub.verify_token"),
+    hub_challenge: str = Query(default="", alias="hub.challenge"),
+) -> Response:
+    """Oficjalny handshake weryfikacyjny Meta / Facebook Webhook."""
+    if hub_mode == "subscribe" and hub_verify_token == settings.meta_webhook_verify_token:
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Invalid Meta webhook verify token")
+
+
+@app.post("/api/webhooks/facebook")
+async def facebook_webhook_receive(request: Request) -> Dict[str, Any]:
+    """
+    Automatyczny odbiór leadów na żywo z Facebooka / Meta (Lead Ads, komentarze na stronie,
+    lub ujednolicony JSON z Social-Groups-Bot / n8n / Make).
+    """
+    payload = await request.json()
+    ingested_ids = []
+
+    # 1. Oficjalny format Meta Graph Webhook: {"entry": [{"changes": [{"value": {...}}]}]}
+    entries = payload.get("entry") if isinstance(payload, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            for change in entry.get("changes", []):
+                val = change.get("value") or {}
+                text = (
+                    val.get("message")
+                    or val.get("text")
+                    or val.get("service_description")
+                    or ""
+                ).strip()
+                if not text:
+                    continue
+                sender = val.get("from") or {}
+                author_name = sender.get("name") or val.get("full_name") or "Cliente Facebook"
+                phone = str(val.get("phone_number") or val.get("phone") or "").strip()
+                post = RawPostIn(
+                    source="Facebook Auto Webhook",
+                    text=text[:1000],
+                    author_name=str(author_name)[:80],
+                    author_url=str(val.get("permalink_url") or "https://facebook.com")[:300],
+                    author_phone=phone,
+                    language="pt",
+                )
+                res = ingest_raw_post(db, post)
+                if res["inserted"]:
+                    ingested_ids.append(res["id"])
+    elif isinstance(payload, dict):
+        # 2. Prosty format JSON (n8n / Make / Evolution API / Social-Groups-Bot)
+        text = str(payload.get("text") or payload.get("message") or payload.get("body") or "").strip()
+        if text:
+            post = RawPostIn(
+                source=str(payload.get("source") or "Social Auto Webhook")[:80],
+                text=text[:1000],
+                author_name=str(payload.get("author_name") or payload.get("name") or "Cliente SP")[:80],
+                author_url=str(payload.get("author_url") or payload.get("url") or "")[:300],
+                author_phone=str(payload.get("phone") or payload.get("author_phone") or "")[:40],
+                language=str(payload.get("language") or "pt")[:5],
+            )
+            res = ingest_raw_post(db, post)
+            if res["inserted"]:
+                ingested_ids.append(res["id"])
+
+    cycle = run_full_cycle(db, load_demo=False, crawl_reddit=False) if ingested_ids else None
+    return {"received": True, "ingested": len(ingested_ids), "pipeline": cycle}
+
+
 @app.post("/api/providers")
 def api_add_provider(prov: ProviderIn) -> Dict[str, Any]:
     import uuid

@@ -310,6 +310,47 @@ def test_whatsapp_twilio_webhook_and_group_export() -> None:
     assert data["pipeline"]["approved_leads"] == 1
 
 
+def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import settings
+
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+
+    # 1. Meta GET verification challenge
+    r_ver = client.get(
+        f"/api/webhooks/facebook?hub.mode=subscribe&hub.verify_token={settings.meta_webhook_verify_token}&hub.challenge=CHALLENGE_123"
+    )
+    assert r_ver.status_code == 200
+    assert r_ver.text == "CHALLENGE_123"
+
+    # 2. Automatic POST from Facebook Page / Lead Ad
+    fb_payload = {
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "value": {
+                            "message": "Preciso de chaveiro 24h urgente na Av. Paulista, São Paulo! Chave quebrou na fechadura.",
+                            "from": {"name": "Lucas Prado"},
+                            "phone_number": "+55 11 99111-2233",
+                            "permalink_url": "https://facebook.com/post/999",
+                        }
+                    }
+                ]
+            }
+        ]
+    }
+    r_post = client.post("/api/webhooks/facebook", json=fb_payload)
+    assert r_post.status_code == 200
+    body = r_post.json()
+    assert body["ingested"] == 1
+    assert body["pipeline"]["approved_leads"] == 1
+    assert len(body["pipeline"]["emails_sent"]) == 3
+
+
+
 
 
 
