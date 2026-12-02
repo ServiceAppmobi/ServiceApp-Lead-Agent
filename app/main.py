@@ -3,9 +3,9 @@ from __future__ import annotations
 import base64
 import re
 from typing import Any, Dict, Optional
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
 from app.config import PROFESSIONS, settings
@@ -22,6 +22,10 @@ from app.modules.payments import (
 )
 from app.modules.provider_discovery import discover_providers_free_web
 from app.modules.sender import _dispatch_email, render_email_step
+from app.modules.whatsapp_ingest import (
+    import_whatsapp_group_export,
+    ingest_twilio_whatsapp_message,
+)
 from app.pipeline import run_followup_sequence, run_full_cycle
 
 app = FastAPI(
@@ -98,6 +102,45 @@ def api_ingest_post(post: RawPostIn, run_pipeline: bool = True) -> Dict[str, Any
     res = ingest_raw_post(db, post)
     cycle = run_full_cycle(db, load_demo=False, crawl_reddit=False) if run_pipeline else None
     return {"ingest": res, "pipeline": cycle}
+
+
+@app.post("/api/webhooks/twilio-whatsapp")
+async def twilio_whatsapp_webhook(request: Request) -> Response:
+    """
+    Oficjalny webhook dla Twojego firmowego Twilio WhatsApp.
+    Odbiera wiadomość klienta (form-urlencoded), zapisuje numer telefonu, uruchamia pipeline
+    i odsyła uprzejmą automatyczną odpowiedź po portugalsku (TwiML XML).
+    """
+    raw_body = (await request.body()).decode("utf-8", errors="replace")
+    parsed = parse_qs(raw_body)
+    from_raw = (parsed.get("From") or [""])[0]
+    body_text = (parsed.get("Body") or [""])[0]
+    profile_name = (parsed.get("ProfileName") or ["Cliente WhatsApp"])[0]
+
+    if body_text.strip():
+        ingest_twilio_whatsapp_message(db, from_raw=from_raw, body=body_text, profile_name=profile_name)
+        run_full_cycle(db, load_demo=False, crawl_reddit=False)
+
+    twiml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<Response><Message>"
+        "Olá! Recebemos seu pedido na ServiceApp. "
+        "Já estamos conectando você com até 3 profissionais avaliados na sua região em São Paulo!"
+        "</Message></Response>"
+    )
+    return Response(content=twiml, media_type="application/xml")
+
+
+@app.post("/api/import/whatsapp")
+def api_import_whatsapp_export(
+    group_name: str = Query(default="Vizinhos São Paulo", description="Nazwa grupy WhatsApp"),
+    chat_text: str = Body(..., media_type="text/plain", description="Wklejona treść eksportu .txt z grupy WhatsApp"),
+    run_pipeline: bool = Query(default=True),
+) -> Dict[str, Any]:
+    """Importuje eksport czatu z grupy WhatsApp (.txt), odsiawa pogaduszki i tworzy leady."""
+    imp = import_whatsapp_group_export(db, raw_text=chat_text, group_name=group_name)
+    cycle = run_full_cycle(db, load_demo=False, crawl_reddit=False) if (run_pipeline and imp["service_requests_ingested"] > 0) else None
+    return {"import": imp, "pipeline": cycle}
 
 
 @app.post("/api/providers")

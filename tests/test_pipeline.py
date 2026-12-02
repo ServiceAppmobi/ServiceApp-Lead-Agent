@@ -270,6 +270,47 @@ def test_freshness_filter_rejects_old_posts() -> None:
     assert is_recent_post_date(None, max_age_days=30) is False
 
 
+def test_whatsapp_twilio_webhook_and_group_export() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+
+    # 1. Przychodząca wiadomość Twilio WhatsApp (z prawdziwym numerem telefonu klienta!)
+    r_wa = client.post(
+        "/api/webhooks/twilio-whatsapp",
+        content="From=whatsapp%3A%2B5511998887766&ProfileName=Carla+Mendes&Body=Procuro+encanador+urgente+em+Pinheiros%2C+S%C3%A3o+Paulo+vazamento+na+pia",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert r_wa.status_code == 200
+    assert "<Response><Message>" in r_wa.text
+    lead = main_mod.db.fetch_one("SELECT * FROM leads WHERE author_name = 'Carla Mendes'")
+    assert lead is not None
+    assert lead["author_phone"] == "+5511998887766"
+    assert lead["service_category"] == "encanador"
+    assert lead["status"] == "sent"
+
+    # 2. Import eksportu grupy WhatsApp (.txt) — pogaduszki odrzucone, zlecenie elektryka przechodzi
+    sample_export = (
+        "02/12/2026 09:10 - Ana: Bom dia vizinhos!\n"
+        "02/12/2026 09:12 - Pedro: Alguém sabe que horas abre a padaria?\n"
+        "02/12/2026 09:15 - Bruno: Pessoal, preciso de eletricista urgente em Moema, disjuntor caindo toda hora! Tel 11 98765-4321\n"
+    )
+    r_imp = client.post(
+        "/api/import/whatsapp?group_name=Vizinhos+Moema",
+        content=sample_export,
+        headers={"Content-Type": "text/plain"},
+    )
+    assert r_imp.status_code == 200
+    data = r_imp.json()
+    assert data["import"]["total_messages_parsed"] == 3
+    assert data["import"]["chatter_ignored"] == 2
+    assert data["import"]["service_requests_ingested"] == 1
+    assert data["pipeline"]["approved_leads"] == 1
+
+
+
 
 
 
