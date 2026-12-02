@@ -177,3 +177,30 @@ def test_stripe_webhook_hmac_and_email_extractor() -> None:
         settings.stripe_webhook_secret = prev_secret
 
 
+def test_aws_dynamics_crm_payload_normalization() -> None:
+    from app.modules.aws_sync import _extract_items, normalize_aws_provider
+
+    odata_payload = {
+        "value": [
+            {
+                "contactid": "dyn-001",
+                "FullName": "Carlos Hidráulica CRM",
+                "EmailAddress1": "carlos.crm@example.com.br",
+                "Telephone1": "+55 11 99999-0001",
+                "Category": "Encanador",
+                "Address1_City": "São Paulo",
+                "Address1_Line2": "Pinheiros",
+            }
+        ]
+    }
+    items = _extract_items(odata_payload)
+    assert len(items) == 1
+    norm = normalize_aws_provider(items[0])
+    assert norm["provider_id"] == "dyn-001"
+    assert norm["email"] == "carlos.crm@example.com.br"
+    assert norm["service_category"] == "encanador"
+    assert norm["neighborhood"] == "Pinheiros"
+    assert norm["source"] == "aws_dynamics_crm"
+
+
+

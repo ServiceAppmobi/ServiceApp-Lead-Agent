@@ -194,6 +194,7 @@ class Settings:
     # AWS WebService (SQL Express + Dynamics CRM)
     aws_providers_api_url: str = os.getenv("AWS_PROVIDERS_API_URL", "").strip().rstrip("/")
     aws_providers_api_key: str = os.getenv("AWS_PROVIDERS_API_KEY", "").strip()
+    aws_auth_header: str = os.getenv("AWS_AUTH_HEADER", "Authorization").strip()
     # Stripe
     stripe_secret_key: str = os.getenv("STRIPE_SECRET_KEY", "").strip()
     stripe_webhook_secret: str = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()

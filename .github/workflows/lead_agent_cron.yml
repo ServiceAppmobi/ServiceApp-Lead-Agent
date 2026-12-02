@@ -19,6 +19,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Restore & persist SQLite state across 24/7 runs
+        uses: actions/cache@v4
+        with:
+          path: serviceapp_leads.db
+          key: lead-agent-db-${{ github.run_id }}
+          restore-keys: |
+            lead-agent-db-
+
       - name: Run 5-module São Paulo pipeline + followups
         env:
           DRY_RUN: ${{ secrets.DRY_RUN || 'true' }}
@@ -29,6 +37,7 @@ jobs:
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           AWS_PROVIDERS_API_URL: ${{ secrets.AWS_PROVIDERS_API_URL }}
           AWS_PROVIDERS_API_KEY: ${{ secrets.AWS_PROVIDERS_API_KEY }}
+          AWS_AUTH_HEADER: ${{ secrets.AWS_AUTH_HEADER || 'Authorization' }}
           TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
