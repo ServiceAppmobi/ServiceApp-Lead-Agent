@@ -360,6 +360,8 @@ class Settings:
     stripe_product_id: str = os.getenv("STRIPE_PRODUCT_ID", "prod_ScqCtPDg6FFrTI").strip()
     # Meta / Facebook Webhook verification token
     meta_webhook_verify_token: str = os.getenv("META_WEBHOOK_VERIFY_TOKEN", "serviceapp_sp_verify").strip()
+    # Optional shared token for syncing leads from GitHub Actions cron -> AWS
+    cron_sync_token: str = os.getenv("CRON_SYNC_TOKEN", "").strip()
     database_path: str = os.getenv("DATABASE_PATH", "./serviceapp_leads.db")
 
 

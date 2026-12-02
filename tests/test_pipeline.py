@@ -350,6 +350,58 @@ def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
     assert len(body["pipeline"]["emails_sent"]) == 3
 
 
+def test_word_truncation_and_prod_no_fake_seed_and_sync_lead() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import settings
+    from app.modules.reporting import _truncate_words
+
+    # 1. Word-boundary truncation
+    sample = "Transporte e içamento de cama king size por fora da casa em Vila Santa Catarina pois não passa na escada"
+    cut = _truncate_words(sample, max_len=90)
+    assert cut == "Transporte e içamento de cama king size por fora da casa em Vila Santa Catarina pois não..."
+
+    # 2. run_full_cycle must NOT seed fake providers when dry_run=False
+    db = _make_temp_db()
+    prev_dry_run = settings.dry_run
+    settings.dry_run = False
+    try:
+        res = run_full_cycle(db, load_demo=False, crawl_reddit=False)
+        assert res["providers_seeded"] == 0
+        assert db.fetch_one("SELECT COUNT(*) as c FROM providers")["c"] == 0
+    finally:
+        settings.dry_run = prev_dry_run
+
+    # 3. POST /api/sync/lead stores GitHub Actions lead in AWS DB for /buy and /success
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+    sync_payload = {
+        "lead_id": "lead_gh_sync_1",
+        "raw_post_id": "raw_gh_sync_1",
+        "service_category": "mudancas_frete",
+        "service_detail": "Transporte e içamento de cama king size em Vila Santa Catarina",
+        "city": "São Paulo",
+        "neighborhood": "Vila Santa Catarina",
+        "estimated_value_brl": 350,
+        "author_name": "Mariana Silva",
+        "author_phone": "+55 11 98888-7777",
+        "status": "sent",
+    }
+    r_sync = client.post("/api/sync/lead", json=sync_payload)
+    assert r_sync.status_code == 200
+    assert r_sync.json()["synced"] is True
+
+    r_buy = client.get("/lead/lead_gh_sync_1/buy")
+    assert r_buy.status_code == 200
+    assert "Vila Santa Catarina" in r_buy.text
+
+    r_paid = client.post("/lead/lead_gh_sync_1/checkout")
+    assert r_paid.status_code == 200
+    assert "Mariana Silva" in r_paid.text
+    assert "+55 11 98888-7777" in r_paid.text
+
+
+
 
 
 

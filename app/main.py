@@ -104,6 +104,83 @@ def api_ingest_post(post: RawPostIn, run_pipeline: bool = True) -> Dict[str, Any
     return {"ingest": res, "pipeline": cycle}
 
 
+@app.post("/api/sync/lead")
+async def api_sync_lead(request: Request) -> Dict[str, Any]:
+    """
+    Synchronizuje lead utworzony na GitHub Actions cron do bazy produkcyjnej na AWS,
+    dzięki czemu strony /lead/{id}/buy i /lead/{id}/success zawsze znajdują ten lead.
+    """
+    if settings.cron_sync_token:
+        token = (request.headers.get("x-sync-token") or "").strip()
+        if token != settings.cron_sync_token:
+            raise HTTPException(status_code=403, detail="Invalid X-Sync-Token")
+
+    data = await request.json()
+    lead_id = str(data.get("lead_id") or "").strip()
+    if not lead_id:
+        raise HTTPException(status_code=400, detail="Missing lead_id")
+
+    raw_post_id = str(data.get("raw_post_id") or f"raw_sync_{lead_id}").strip()
+    service_detail = str(data.get("service_detail") or "").strip()
+    created_at = str(data.get("created_at") or utc_now_iso())
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO raw_posts (
+            id, source, text, author_name, author_url, author_phone, found_at, language, processed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+        """,
+        (
+            raw_post_id,
+            str(data.get("source") or "GitHub Actions Sync"),
+            service_detail or "Synced lead",
+            str(data.get("author_name") or "Cliente SP"),
+            str(data.get("author_url") or ""),
+            str(data.get("author_phone") or ""),
+            created_at,
+            str(data.get("language") or "pt"),
+        ),
+    )
+
+    db.execute(
+        """
+        INSERT OR IGNORE INTO leads (
+            lead_id, raw_post_id, service_category, service_detail, city, neighborhood,
+            country, lat, lng, urgency, language, has_location, has_contact,
+            is_spam, is_buy_intent, estimated_value_brl, confidence,
+            author_name, author_url, author_phone, status, reject_reason, sold_to_provider_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            lead_id,
+            raw_post_id,
+            str(data.get("service_category") or "marido_de_aluguel"),
+            service_detail,
+            str(data.get("city") or "São Paulo"),
+            str(data.get("neighborhood") or ""),
+            str(data.get("country") or "Brasil"),
+            data.get("lat"),
+            data.get("lng"),
+            str(data.get("urgency") or "esta_semana"),
+            str(data.get("language") or "pt"),
+            int(data.get("has_location") if data.get("has_location") is not None else 1),
+            int(data.get("has_contact") if data.get("has_contact") is not None else 0),
+            int(data.get("is_spam") if data.get("is_spam") is not None else 0),
+            int(data.get("is_buy_intent") if data.get("is_buy_intent") is not None else 1),
+            int(data.get("estimated_value_brl") or 300),
+            float(data.get("confidence") or 0.9),
+            str(data.get("author_name") or "Cliente SP"),
+            str(data.get("author_url") or ""),
+            str(data.get("author_phone") or ""),
+            str(data.get("status") or "sent"),
+            str(data.get("reject_reason") or ""),
+            data.get("sold_to_provider_id"),
+            created_at,
+        ),
+    )
+    return {"synced": True, "lead_id": lead_id}
+
+
 @app.post("/api/webhooks/twilio-whatsapp")
 async def twilio_whatsapp_webhook(request: Request) -> Response:
     """

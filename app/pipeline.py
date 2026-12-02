@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
+from app.config import settings
 from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
@@ -14,6 +15,7 @@ from app.modules.crawler import (
     seed_sao_paulo_providers,
 )
 from app.modules.matcher import match_providers_for_lead
+from app.modules.provider_discovery import discover_providers_gemini_saopaulo
 from app.modules.sender import send_lead_email
 from app.modules.twilio_notifier import send_twilio_alert
 from app.modules.verifier import verify_lead, verify_provider_can_receive
@@ -34,6 +36,7 @@ def run_full_cycle(
     """
     summary: Dict[str, Any] = {
         "providers_seeded": 0,
+        "providers_discovered": 0,
         "crawled_raw_posts": 0,
         "cleaned_leads": 0,
         "approved_leads": 0,
@@ -43,7 +46,7 @@ def run_full_cycle(
         "skipped_providers": [],
     }
 
-    if ensure_seed_providers:
+    if ensure_seed_providers and settings.dry_run:
         existing_provs = db.fetch_one("SELECT COUNT(*) as cnt FROM providers")
         if not existing_provs or existing_provs["cnt"] == 0:
             summary["providers_seeded"] = seed_sao_paulo_providers(db)
@@ -92,6 +95,15 @@ def run_full_cycle(
 
         # 3. MATCHER (max 3 najbliższych usługodawców)
         matched = match_providers_for_lead(db, lead)
+        if len(matched) < settings.max_providers_per_lead and settings.gemini_api_key:
+            newly_found = discover_providers_gemini_saopaulo(
+                db,
+                lead["service_category"],
+                lead.get("neighborhood") or lead["city"],
+            )
+            summary["providers_discovered"] += len(newly_found)
+            if newly_found:
+                matched = match_providers_for_lead(db, lead)
         sent_for_lead = 0
 
         for prov in matched:

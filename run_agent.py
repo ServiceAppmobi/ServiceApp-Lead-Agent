@@ -4,6 +4,9 @@ import argparse
 import json
 import re
 
+import httpx
+
+from app.config import settings
 from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
 from app.modules.reporting import (
@@ -90,6 +93,27 @@ def main() -> None:
 
     if args.followups:
         report["followups"] = run_followup_sequence(db, force_test=False)
+
+    # Synchronizuj zatwierdzone/wysłane leady do produkcyjnego API na AWS (jedna wspólna baza pod Stripe /lead/{id}/success)
+    if settings.public_base_url.startswith("https://") and "127.0.0.1" not in settings.public_base_url:
+        leads_to_sync = db.fetch_all(
+            "SELECT * FROM leads WHERE status IN ('ready_to_send', 'sent') ORDER BY created_at DESC LIMIT 30"
+        )
+        headers = {"X-Sync-Token": settings.cron_sync_token} if settings.cron_sync_token else {}
+        synced_count = 0
+        for l_row in leads_to_sync:
+            try:
+                r = httpx.post(
+                    f"{settings.public_base_url.rstrip('/')}/api/sync/lead",
+                    json=l_row,
+                    headers=headers,
+                    timeout=6.0,
+                )
+                if r.status_code < 400:
+                    synced_count += 1
+            except Exception:
+                continue
+        report["aws_leads_synced"] = synced_count
 
     md_report = render_markdown_report(db)
     write_github_step_summary(md_report)

@@ -174,6 +174,16 @@ def write_github_step_summary(markdown: str) -> bool:
     return True
 
 
+def _truncate_words(text: str, max_len: int = 110) -> str:
+    clean = " ".join((text or "").split())
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len].rsplit(" ", 1)[0]
+    if not cut:
+        cut = clean[:max_len]
+    return cut.rstrip(".,;:-") + "..."
+
+
 def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
     m = collect_report_metrics(db)
     e = m["emails"]
@@ -199,10 +209,11 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
                 if item.get("author_url")
                 else ""
             )
+            detail_clean = _truncate_words(item["service_detail"], 110)
             rows_html += (
                 f'<tr style="border-bottom:1px solid #EDF2F8;">'
                 f'<td style="padding:8px 4px;"><strong>{prof_name}</strong> ({loc})<br/>'
-                f'<span style="font-size:12px;color:#4B5E77;">{item["service_detail"][:90]}{link_part}</span></td>'
+                f'<span style="font-size:12px;color:#4B5E77;">{detail_clean}{link_part}</span></td>'
                 f'<td align="right" style="padding:8px 4px;white-space:nowrap;">~R$ {item["estimated_value_brl"]}</td>'
                 f'</tr>'
             )
@@ -226,6 +237,7 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found (Total)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Approved Leads (rejected: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Providers in São Paulo DB</td><td align="right"><strong>{m['providers_total']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Offers Sent (Total Emails)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Email Opens</td><td align="right"><strong>{e['opened']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>BUY (Stripe) Clicks</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>

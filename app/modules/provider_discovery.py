@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import html as html_lib
+import json
 import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote, urljoin
 
 import httpx
 
-from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS
+from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
 from app.database import Database
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -153,3 +154,104 @@ def discover_providers_free_web(
         "skipped_no_email": skipped_no_email,
         "providers": [{"name": p["name"], "email": p["email"]} for p in saved],
     }
+
+
+def discover_providers_gemini_saopaulo(
+    db: Database,
+    profession_slug: str,
+    neighborhood: str = "São Paulo",
+    max_results: int = 5,
+) -> List[Dict[str, Any]]:
+    """
+    KROK 2 ze specyfikacji: automatycznie wyszukuje NOWYCH, prawdziwych usługodawców
+    w danej dzielnicy São Paulo przez Gemini Google Search + wyciąga ich publiczny e-mail
+    (ze strony www / Google Business / katalogów) i zapisuje do `providers` z has_serviceapp=0.
+    """
+    if profession_slug not in PROFESSIONS or not settings.gemini_api_key:
+        return []
+
+    prof = PROFESSIONS[profession_slug]
+    bairro = neighborhood.strip() if neighborhood and neighborhood.lower() != "são paulo" else "São Paulo"
+    prompt = (
+        f"Use Google Search to find up to {max_results} REAL local businesses or independent service providers "
+        f"for '{prof.label_pt}' ({profession_slug}) in {bairro}, São Paulo, Brazil. "
+        f"Look for businesses that have a public website or public business email address (e.g., contato@..., atendimento@..., comercial@...). "
+        f"Do NOT invent fake emails — only include an email if it is publicly listed, or leave email empty and include their real website URL. "
+        f"Return ONLY a JSON array: "
+        f'[{{"name": "business name", "email": "public email or empty string", "website": "https://...", "phone": "+55 11 ...", "neighborhood": "bairro in SP"}}].'
+    )
+
+    try:
+        from google import genai
+
+        client = genai.Client(api_key=settings.gemini_api_key)
+        if hasattr(client, "interactions"):
+            interaction = client.interactions.create(
+                model=settings.gemini_model,
+                input=prompt,
+                tools=[{"type": "google_search"}],
+                store=False,
+            )
+            raw_text = (interaction.output_text or "").strip()
+        else:
+            from google.genai import types
+
+            resp = client.models.generate_content(
+                model=settings.gemini_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                ),
+            )
+            raw_text = (resp.text or "").strip()
+    except Exception as exc:
+        print(f"[discover_providers_gemini_saopaulo:{profession_slug}] Gemini error: {exc}")
+        return []
+
+    match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+    if not match:
+        return []
+    try:
+        items = json.loads(match.group(0))
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+
+    saved: List[Dict[str, Any]] = []
+    for item in items[:max_results]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        website = str(item.get("website") or "").strip()
+        raw_email = str(item.get("email") or "").strip().lower()
+        email = extract_public_email_from_html(raw_email) if raw_email else None
+        if not email and website.startswith("http"):
+            email = fetch_public_email_from_website(website, timeout=4.0)
+        if not email:
+            continue
+
+        item_bairro = str(item.get("neighborhood") or bairro or "Centro").strip()
+        lat, lng = SAO_PAULO_NEIGHBORHOODS.get(
+            item_bairro,
+            SAO_PAULO_NEIGHBORHOODS.get(bairro, SAO_PAULO_NEIGHBORHOODS["Centro"]),
+        )
+        pid_hash = hashlib.sha256(f"gemini_sp|{email}".encode("utf-8")).hexdigest()[:10]
+        record = {
+            "provider_id": f"prov_sp_{pid_hash}",
+            "name": name[:80] or f"{prof.label_pt} {item_bairro}",
+            "email": email,
+            "phone": str(item.get("phone") or "")[:30],
+            "service_category": profession_slug,
+            "city": "São Paulo",
+            "neighborhood": item_bairro,
+            "lat": lat,
+            "lng": lng,
+            "languages": ["pt"],
+            "has_serviceapp": False,
+            "source": "gemini_google_discovery",
+        }
+        db.upsert_provider(record)
+        saved.append(record)
+
+    return saved
