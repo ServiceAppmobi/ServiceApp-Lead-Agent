@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import email.utils
 import hashlib
+import html as html_lib
 import json
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -255,6 +259,58 @@ def crawl_gemini_google_search_saopaulo(
                 author_name=str(item.get("author_name") or "Cliente SP")[:80],
                 author_url=str(item.get("author_url") or "")[:300],
                 language=str(item.get("language") or "pt")[:5],
+            )
+            res = ingest_raw_post(db, post)
+            if res["inserted"]:
+                inserted_ids.append(res["id"])
+
+    return inserted_ids
+
+
+def crawl_google_news_rss_saopaulo(db: Database, max_age_days: int = 14) -> List[str]:
+    """
+    Darmowy monitor publicznych wzmianek w Google News RSS (ten sam mechanizm co Social-Groups-Bot),
+    skupiony na zapytaniach o fachowców w São Paulo (0 zł, bez blokad 403).
+    """
+    inserted_ids: List[str] = []
+    queries = [
+        '("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") "São Paulo"',
+        '("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") "São Paulo"',
+        '("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") "São Paulo"',
+        '("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") "São Paulo"',
+    ]
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
+
+    for q in queries:
+        url = f"https://news.google.com/rss/search?q={quote(q)}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+        try:
+            resp = httpx.get(url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"}, timeout=10.0, follow_redirects=True)
+            if resp.status_code != 200 or "<item>" not in resp.text:
+                continue
+            root = ET.fromstring(resp.text)
+        except Exception:
+            continue
+
+        for item in root.findall(".//item")[:10]:
+            title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
+            link = (item.findtext("link", default="") or "").strip()
+            desc = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", default=""))).strip()
+            pub_date = item.findtext("pubDate", default="")
+            if pub_date:
+                try:
+                    pub_ts = email.utils.parsedate_to_datetime(pub_date).timestamp()
+                    if pub_ts < cutoff_ts:
+                        continue
+                except Exception:
+                    pass
+            if not title or not link:
+                continue
+            post = RawPostIn(
+                source="GoogleNews RSS (SP)",
+                text=f"{title}. {desc}".strip()[:1000],
+                author_name="Cliente SP",
+                author_url=link[:300],
+                language="pt",
             )
             res = ingest_raw_post(db, post)
             if res["inserted"]:

@@ -9,6 +9,7 @@ from app.modules.crawler import (
     crawl_demo_sao_paulo_batch,
     crawl_free_web_saopaulo,
     crawl_gemini_google_search_saopaulo,
+    crawl_google_news_rss_saopaulo,
     crawl_public_reddit_saopaulo,
     seed_sao_paulo_providers,
 )
@@ -24,6 +25,7 @@ def run_full_cycle(
     crawl_reddit: bool = False,
     crawl_free_web: bool = False,
     crawl_gemini_search: bool = False,
+    crawl_google_news_rss: bool = False,
     ensure_seed_providers: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -52,6 +54,8 @@ def run_full_cycle(
         crawled_ids.extend(crawl_demo_sao_paulo_batch(db))
     if crawl_gemini_search:
         crawled_ids.extend(crawl_gemini_google_search_saopaulo(db))
+    if crawl_google_news_rss:
+        crawled_ids.extend(crawl_google_news_rss_saopaulo(db))
     if crawl_reddit:
         crawled_ids.extend(crawl_public_reddit_saopaulo(db))
     if crawl_free_web:

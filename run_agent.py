@@ -21,6 +21,7 @@ def main() -> None:
     )
     parser.add_argument("--demo", action="store_true", help="Załaduj paczkę testową São Paulo")
     parser.add_argument("--gemini-search", action="store_true", help="Szukaj realnych leadów SP przez Gemini Google Search")
+    parser.add_argument("--google-news-rss", action="store_true", help="Darmowy monitor Google News RSS dla São Paulo")
     parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
     parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
@@ -82,6 +83,7 @@ def main() -> None:
         db,
         load_demo=args.demo,
         crawl_gemini_search=args.gemini_search,
+        crawl_google_news_rss=args.google_news_rss,
         crawl_reddit=args.reddit,
         crawl_free_web=args.free_web,
     )
