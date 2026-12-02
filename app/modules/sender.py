@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import smtplib
 import uuid
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from typing import Any, Dict, Tuple
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
@@ -20,6 +23,41 @@ BRAND_INK = "#0F1B2D"
 BRAND_MUTED = "#6B7A90"
 BRAND_SURFACE = "#F1F5FA"
 BRAND_FOOTER = "#F4F7FB"
+
+LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "serviceapp_logo.jpg"
+LOGO_CID = "serviceapp-logo"
+
+
+def _load_logo_bytes() -> Optional[bytes]:
+    if LOGO_PATH.exists():
+        return LOGO_PATH.read_bytes()
+    return None
+
+
+def _download_button_label(lang: str) -> str:
+    return {
+        "pt": "Baixar o app",
+        "pl": "Pobierz aplikację",
+        "es": "Descargar la app",
+        "en": "Download the app",
+    }.get((lang or "pt").lower(), "Baixar o app")
+
+
+def _download_app_button_html(url: str, lang: str = "pt", compact: bool = False) -> str:
+    """Przycisk gradientowy 1:1 ze zdjęcia: biały trójkąt ▶ + napis w języku maila."""
+    label = _download_button_label(lang)
+    pad = "8px 14px" if compact else "11px 20px"
+    font_size = "13px" if compact else "14.5px"
+    return (
+        f'<a href="{url}" style="display:inline-block;'
+        f'background:#1E7AFF;'
+        f'background-image:linear-gradient(90deg,#4DC1FF 0%,#2484F5 55%,#124FC4 100%);'
+        f'color:#ffffff;text-decoration:none;font-weight:800;font-size:{font_size};'
+        f'line-height:1.2;padding:{pad};border-radius:10px;white-space:nowrap;">'
+        f'<span style="font-size:11px;margin-right:6px;vertical-align:middle;">&#9654;</span>'
+        f'<span style="vertical-align:middle;">{label}</span>'
+        f'</a>'
+    )
 
 
 def _choose_ab_version(lead_id: str, provider_id: str) -> str:
@@ -58,15 +96,15 @@ def _language_label(lang: str) -> str:
 
 
 def _brand_logo_html(size: int = 20) -> str:
-    """Email-safe ServiceApp wordmark + niebieski heksagon (bez łamania w Gmail/Outlook)."""
-    box = 28 if size >= 18 else 22
-    font_hex = 16 if size >= 18 else 12
+    """Prawdziwe logo ServiceApp (cid:serviceapp-logo) + wordmark ServiceApp."""
+    img_size = 34 if size >= 18 else 24
     return (
         f'<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="display:inline-table;vertical-align:middle;">'
         f'<tr>'
-        f'<td align="center" valign="middle" width="{box}" height="{box}" '
-        f'style="width:{box}px;height:{box}px;border-radius:8px;background:linear-gradient(135deg,{BRAND_BLUE},{BRAND_BLUE_2});'
-        f'color:#ffffff;font-size:{font_hex}px;font-weight:900;line-height:{box}px;text-align:center;">&#11041;</td>'
+        f'<td align="center" valign="middle" width="{img_size}" height="{img_size}">'
+        f'<img src="cid:{LOGO_CID}" alt="ServiceApp" width="{img_size}" height="{img_size}" '
+        f'style="display:block;width:{img_size}px;height:{img_size}px;border-radius:8px;object-fit:contain;" />'
+        f'</td>'
         f'<td style="padding-left:8px;font-size:{size}px;font-weight:900;letter-spacing:-0.02em;color:{BRAND_INK};white-space:nowrap;">'
         f'Service<span style="color:{BRAND_BLUE};">App</span>'
         f'</td>'
@@ -160,9 +198,10 @@ def render_email_step(
             <tr>
               <td align="center" style="padding:22px 20px;">
                 {_brand_logo_html(size=15)}
+                <div style="margin-top:14px;">
+                  {_download_app_button_html(download_url, lang="pt", compact=True)}
+                </div>
                 <p style="margin:12px 0 0;font-size:12.5px;font-weight:700;line-height:1.6;color:{BRAND_INK};">
-                  <a href="{download_url}" style="color:{BRAND_BLUE};text-decoration:none;">mobile.serviceapp.mobi</a>
-                  <span style="color:#B9C6D6;margin:0 6px;">|</span>
                   <a href="mailto:office@serviceapp.mobi" style="color:{BRAND_INK};text-decoration:none;">Ajuda</a>
                   <span style="color:#B9C6D6;margin:0 6px;">|</span>
                   <a href="{unsub_url}" style="color:{BRAND_INK};text-decoration:none;">Descadastrar</a>
@@ -179,6 +218,7 @@ def render_email_step(
         </td>
       </tr>"""
 
+    email_lang = "pt"
     top_bar_html = f"""
       <!-- 1. TOP BAR -->
       <tr>
@@ -187,7 +227,7 @@ def render_email_step(
             <tr>
               <td align="left" valign="middle">{_brand_logo_html(size=18)}</td>
               <td align="right" valign="middle">
-                <a href="{download_url}" style="font-size:13px;font-weight:700;color:{BRAND_BLUE};text-decoration:underline;">mobile.serviceapp.mobi</a>
+                {_download_app_button_html(download_url, lang=email_lang, compact=True)}
               </td>
             </tr>
           </table>
@@ -474,11 +514,20 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
     if not settings.smtp_username or not settings.smtp_password:
         return "dry_run_no_smtp_credentials"
 
-    msg = MIMEMultipart("alternative")
+    msg = MIMEMultipart("related")
     msg["Subject"] = subject
     msg["From"] = settings.email_from
     msg["To"] = to_email
-    msg.attach(MIMEText(html_body, "html", "utf-8"))
+    alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(html_body, "html", "utf-8"))
+    msg.attach(alt)
+
+    logo_bytes = _load_logo_bytes()
+    if logo_bytes and f"cid:{LOGO_CID}" in html_body:
+        img = MIMEImage(logo_bytes, _subtype="jpeg")
+        img.add_header("Content-ID", f"<{LOGO_CID}>")
+        img.add_header("Content-Disposition", "inline", filename="serviceapp_logo.jpg")
+        msg.attach(img)
 
     with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=15) as server:
         if settings.smtp_use_tls:
@@ -490,17 +539,27 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
 
 
 def _dispatch_email(to_email: str, subject: str, html_body: str) -> str:
-    """Wysyłka przez Twoje istniejące konto Resend lub skrzynkę Outlook SMTP."""
+    """Wysyłka przez Twoje istniejące konto Resend lub skrzynkę Outlook SMTP (z inline logo)."""
     if settings.email_provider == "resend" and settings.resend_api_key:
+        payload: Dict[str, Any] = {
+            "from": settings.email_from,
+            "to": [to_email],
+            "subject": subject,
+            "html": html_body,
+        }
+        logo_bytes = _load_logo_bytes()
+        if logo_bytes and f"cid:{LOGO_CID}" in html_body:
+            payload["attachments"] = [
+                {
+                    "filename": "serviceapp_logo.jpg",
+                    "content": base64.b64encode(logo_bytes).decode("ascii"),
+                    "content_id": LOGO_CID,
+                }
+            ]
         resp = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {settings.resend_api_key}"},
-            json={
-                "from": settings.email_from,
-                "to": [to_email],
-                "subject": subject,
-                "html": html_body,
-            },
+            json=payload,
             timeout=10.0,
         )
         if resp.status_code >= 400:

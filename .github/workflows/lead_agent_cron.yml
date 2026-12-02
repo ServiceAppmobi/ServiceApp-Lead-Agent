@@ -11,6 +11,11 @@ on:
         description: "Opcjonalnie: wpisz swój e-mail, aby wysłać 1 próbnego maila przez Resend"
         required: false
         default: ""
+      send_report:
+        description: "Zaznacz, aby od razu wysłać raport dzienny na pawel.karolak@serviceapp.mobi"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   run-lead-agent:
@@ -54,14 +59,15 @@ jobs:
           MAX_DAILY_EMAILS: ${{ secrets.MAX_DAILY_EMAILS || '50' }}
           MAX_PROVIDERS_PER_LEAD: "3"
           ENFORCE_SEND_HOURS: "true"
-          REPORT_EMAIL: ${{ secrets.REPORT_EMAIL }}
+          REPORT_EMAIL: ${{ secrets.REPORT_EMAIL || 'pawel.karolak@serviceapp.mobi' }}
+          SEND_REPORT_NOW: ${{ inputs.send_report }}
           TEST_EMAIL: ${{ inputs.test_email }}
         run: |
           if [ -n "$TEST_EMAIL" ]; then
             python run_agent.py --test-email "$TEST_EMAIL"
           else
             HOUR_UTC=$(date -u +%H)
-            if [ -n "$REPORT_EMAIL" ] && [ "$HOUR_UTC" = "23" ]; then
+            if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "23" ]; then
               python run_agent.py --sync-aws --free-web --reddit --followups --report-email "$REPORT_EMAIL"
             else
               python run_agent.py --sync-aws --free-web --reddit --followups

@@ -6,7 +6,7 @@ from typing import Any, Dict
 
 from app.config import PROFESSIONS, settings
 from app.database import Database
-from app.modules.sender import _dispatch_email
+from app.modules.sender import _brand_logo_html, _dispatch_email
 
 
 def collect_report_metrics(db: Database) -> Dict[str, Any]:
@@ -186,6 +186,7 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
 <html lang="pl">
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5FA;padding:20px;color:#0F1B2D;">
   <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;padding:24px;border:1px solid #DCE8F7;">
+    <div style="margin-bottom:14px;">{_brand_logo_html(size=18)}</div>
     <h2 style="margin:0 0 6px;color:#1E7AFF;">Raport dzienny — ServiceApp Lead Agent (São Paulo)</h2>
     <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Tryb: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">

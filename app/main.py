@@ -223,12 +223,22 @@ def api_list_emails() -> Dict[str, Any]:
     return {"emails": rows}
 
 
+@app.get("/assets/serviceapp_logo.jpg")
+def serve_logo() -> Response:
+    from app.modules.sender import _load_logo_bytes
+
+    data = _load_logo_bytes()
+    if not data:
+        raise HTTPException(status_code=404, detail="Logo not found")
+    return Response(content=data, media_type="image/jpeg")
+
+
 @app.get("/api/emails/{email_id}/preview", response_class=HTMLResponse)
 def preview_email(email_id: str) -> str:
     row = db.fetch_one("SELECT html_body FROM sent_emails WHERE email_id = ?", (email_id,))
     if not row:
         raise HTTPException(status_code=404, detail="Email not found")
-    return row["html_body"]
+    return row["html_body"].replace("cid:serviceapp-logo", "/assets/serviceapp_logo.jpg")
 
 
 @app.get("/track/open/{email_id}.gif")
