@@ -198,6 +198,7 @@ class Settings:
     # Stripe
     stripe_secret_key: str = os.getenv("STRIPE_SECRET_KEY", "").strip()
     stripe_webhook_secret: str = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+    stripe_product_id: str = os.getenv("STRIPE_PRODUCT_ID", "prod_ScqCtPDg6FFrTI").strip()
     database_path: str = os.getenv("DATABASE_PATH", "./serviceapp_leads.db")
 
 

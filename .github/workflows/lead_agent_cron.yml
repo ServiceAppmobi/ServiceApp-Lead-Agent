@@ -46,6 +46,8 @@ jobs:
           AWS_AUTH_HEADER: ${{ secrets.AWS_AUTH_HEADER || 'Authorization' }}
           TWILIO_ACCOUNT_SID: ${{ secrets.TWILIO_ACCOUNT_SID }}
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
+          STRIPE_SECRET_KEY: ${{ secrets.STRIPE_SECRET_KEY }}
+          STRIPE_PRODUCT_ID: ${{ secrets.STRIPE_PRODUCT_ID || 'prod_ScqCtPDg6FFrTI' }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
           ENFORCE_SEND_HOURS: "true"
           TEST_EMAIL: ${{ inputs.test_email }}

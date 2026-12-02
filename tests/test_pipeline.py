@@ -217,5 +217,16 @@ def test_send_test_email_endpoint_safe_without_keys() -> None:
     assert body["delivery_mode"] == "dry_run_no_mail_credentials"
 
 
+def test_stripe_product_id_and_brl_formatting() -> None:
+    from app.config import settings
+    from app.modules.payments import format_currency_amount
+
+    assert settings.stripe_product_id == "prod_ScqCtPDg6FFrTI"
+    assert format_currency_amount(1990, "brl") == "R$ 19,90"
+    assert format_currency_amount(7900, "brl") == "R$ 79,00"
+    assert format_currency_amount(1500, "eur") == "€ 15.00"
+
+
+
 
 

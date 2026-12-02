@@ -11,6 +11,7 @@ import httpx
 
 from app.config import PROFESSIONS, settings
 from app.database import Database, utc_now_iso
+from app.modules.payments import create_stripe_checkout_session, format_currency_amount
 
 
 def _choose_ab_version(lead_id: str, provider_id: str) -> str:
@@ -65,7 +66,7 @@ def render_email_step(
     loc = _location_label(lead)
     dist_str = f"{distance_km:.1f} km"
     val_brl = int(lead.get("estimated_value_brl") or 300)
-    price_brl = settings.lead_price_brl
+    price_label = format_currency_amount(int(settings.lead_price_brl) * 100, "brl")
 
     is_public_backend = (
         settings.public_base_url.startswith("https://")
@@ -73,14 +74,26 @@ def render_email_step(
         and "localhost" not in settings.public_base_url
     )
 
+    # Jeśli ustawiony jest STRIPE_SECRET_KEY -> generujemy bezpośredni link Stripe Checkout
+    # z dokładną ceną produktu z Brazylii (STRIPE_PRODUCT_ID = prod_ScqCtPDg6FFrTI).
+    stripe_url = None
+    if settings.stripe_secret_key:
+        try:
+            session = create_stripe_checkout_session(lead=lead, provider_id=provider["provider_id"])
+            stripe_url = session.get("url")
+            if session.get("price_formatted"):
+                price_label = session["price_formatted"]
+        except Exception:
+            stripe_url = None
+
     if is_public_backend:
-        buy_url = f"{settings.public_base_url}/track/click/{email_id}?target=buy"
+        buy_url = stripe_url or f"{settings.public_base_url}/track/click/{email_id}?target=buy"
         download_url = f"{settings.public_base_url}/track/click/{email_id}?target=download"
         unsub_url = f"{settings.public_base_url}/unsubscribe/{provider['provider_id']}"
         open_pixel_html = f'<img src="{settings.public_base_url}/track/open/{email_id}.gif" width="1" height="1" alt="" style="display:none;" />'
     else:
         base_app = settings.serviceapp_download_url.rstrip("/") + "/"
-        buy_url = f"{base_app}?ref={lead['lead_id']}&action=buy&pid={provider['provider_id']}"
+        buy_url = stripe_url or f"{base_app}?ref={lead['lead_id']}&action=buy&pid={provider['provider_id']}"
         download_url = f"{base_app}?ref={lead['lead_id']}&pid={provider['provider_id']}"
         unsub_url = f"mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp%20({provider['email']})"
         open_pixel_html = ""
@@ -120,7 +133,7 @@ def render_email_step(
 
     <div style="text-align: center; margin: 24px 0;">
       <a href="{buy_url}" style="display: inline-block; background: #2563eb; color: #ffffff; text-decoration: none; font-weight: 700; padding: 14px 24px; border-radius: 8px; font-size: 15px;">
-        COMPRAR DADOS DE CONTATO — R$ {price_brl}
+        COMPRAR DADOS DE CONTATO — {price_label}
       </a>
       <p style="font-size: 12px; color: #6b7280; margin-top: 8px;">
         Após a confirmação, você recebe na hora: nome, telefone/WhatsApp e bairro do cliente.
@@ -178,7 +191,7 @@ def render_email_step(
       </a>
     </div>
     <p style="text-align:center; font-size:13px;">
-      Ou <a href="{buy_url}" style="color:#2563eb;">comprar apenas este contato por R$ {price_brl}</a>.
+      Ou <a href="{buy_url}" style="color:#2563eb;">comprar apenas este contato por {price_label}</a>.
     </p>
     <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
       <a href="{unsub_url}" style="color: #6b7280;">Descadastrar deste tipo de alerta</a> • Equipe ServiceApp
