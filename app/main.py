@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import base64
+import re
 from typing import Any, Dict, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -15,6 +17,7 @@ from app.modules.crawler import ingest_raw_post, seed_sao_paulo_providers
 from app.modules.payments import (
     create_stripe_checkout_session,
     parse_stripe_event,
+    verify_stripe_checkout_session,
     verify_stripe_webhook_signature,
 )
 from app.modules.provider_discovery import discover_providers_free_web
@@ -272,6 +275,127 @@ def unsubscribe_provider(provider_id: str) -> str:
 </body></html>"""
 
 
+def _render_unlocked_contact_card(lead: Dict[str, Any]) -> str:
+    """
+    Okienko po potwierdzonej płatności Stripe:
+    dane zlecenia + numer telefonu + przycisk Zadzwoń przez Tel + przycisk Zadzwoń przez WhatsApp.
+    """
+    prof = PROFESSIONS.get(lead["service_category"])
+    prof_label = prof.label_pt if prof else lead["service_category"]
+    loc = f"{lead['neighborhood']}, {lead['city']}" if lead.get("neighborhood") else lead["city"]
+    raw_phone = (lead.get("author_phone") or "").strip()
+    digits = re.sub(r"\D", "", raw_phone)
+    tel_href = f"tel:+{digits}" if digits else "#"
+    wa_text = quote(
+        f"Olá {lead.get('author_name', '')}! Sou profissional parceiro da ServiceApp ({prof_label}) "
+        f"e recebi seu pedido em {loc}. Posso te ajudar agora?"
+    )
+    wa_href = f"https://wa.me/{digits}?text={wa_text}" if digits else "#"
+    download_link = f"{settings.serviceapp_download_url.rstrip('/')}/?ref={lead['lead_id']}&from=paid"
+
+    call_buttons = (
+        f"""
+        <a href="{tel_href}" style="display:block;background:#1E7AFF;color:#ffffff;text-decoration:none;text-align:center;font-size:16px;font-weight:900;padding:16px 20px;border-radius:16px;margin-top:16px;">
+          &#128222; LIGAR POR TELEFONE ({raw_phone})
+        </a>
+        <a href="{wa_href}" target="_blank" rel="noopener" style="display:block;background:#25D366;color:#ffffff;text-decoration:none;text-align:center;font-size:16px;font-weight:900;padding:16px 20px;border-radius:16px;margin-top:12px;">
+          &#128172; CHAMAR / LIGAR NO WHATSAPP
+        </a>
+        """
+        if digits
+        else f"""
+        <div style="background:#FEF3C7;color:#92400E;padding:14px;border-radius:12px;margin-top:14px;font-size:14px;">
+          O cliente não deixou número no post — entre em contato direto pelo perfil de origem:<br/>
+          <a href="{lead['author_url']}" target="_blank" rel="noopener" style="color:#1E7AFF;font-weight:700;">{lead['author_url']}</a>
+        </div>
+        """
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Contato Liberado — Pedido #{lead['lead_id'].upper()} | ServiceApp</title>
+</head>
+<body style="margin:0;padding:20px 12px;background:#F1F5FA;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0F1B2D;">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:20px;border:1px solid #DCE8F7;overflow:hidden;box-shadow:0 14px 40px rgba(15,27,45,0.10);">
+    <div style="background:linear-gradient(135deg,#1E7AFF 0%,#2A9DFF 100%);padding:24px 22px;color:#ffffff;">
+      <div style="display:inline-block;background:rgba(255,255,255,0.22);border-radius:999px;padding:6px 12px;font-size:11px;font-weight:900;letter-spacing:0.08em;">
+        &#10003; PAGAMENTO CONFIRMADO &bull; CONTATO LIBERADO
+      </div>
+      <h1 style="margin:14px 0 0;font-size:24px;font-weight:900;line-height:1.15;">
+        Dados do cliente liberados!
+      </h1>
+      <p style="margin:8px 0 0;font-size:14px;color:#EAF3FF;">
+        Ligue ou chame no WhatsApp agora para fechar o serviço primeiro.
+      </p>
+    </div>
+
+    <div style="padding:22px;">
+      <div style="background:#F7FAFF;border:1.5px solid #EAF3FF;border-radius:16px;padding:18px;">
+        <p style="margin:0;font-size:11px;font-weight:900;letter-spacing:0.15em;color:#1E7AFF;">PEDIDO #{lead['lead_id'].upper()}</p>
+        <h2 style="margin:6px 0 12px;font-size:19px;font-weight:900;color:#0F1B2D;">{prof_label} em {loc}</h2>
+        <p style="margin:6px 0;font-size:14.5px;"><strong>Cliente:</strong> {lead['author_name']}</p>
+        <p style="margin:6px 0;font-size:14.5px;"><strong>Telefone / WhatsApp:</strong> <span style="color:#1E7AFF;font-weight:800;">{raw_phone or 'Via perfil de origem'}</span></p>
+        <p style="margin:6px 0;font-size:14.5px;"><strong>Serviço:</strong> {lead['service_detail']}</p>
+        <p style="margin:6px 0;font-size:14.5px;"><strong>Local:</strong> {loc}</p>
+        <p style="margin:6px 0;font-size:14.5px;"><strong>Valor estimado:</strong> ~R$ {lead['estimated_value_brl']}</p>
+      </div>
+
+      {call_buttons}
+
+      <div style="margin-top:22px;padding:16px;background:#EAF3FF;border-radius:16px;text-align:center;">
+        <p style="margin:0 0 10px;font-size:13.5px;font-weight:700;color:#0F1B2D;">
+          Quer receber os próximos <strong>3 leads GRÁTIS</strong> direto no celular?
+        </p>
+        <a href="{download_link}" style="display:inline-block;background:#ffffff;color:#1E7AFF;border:2px solid #1E7AFF;text-decoration:none;padding:11px 18px;border-radius:12px;font-weight:900;font-size:13.5px;">
+          BAIXAR SERVICEAPP (mobile.serviceapp.mobi)
+        </a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>"""
+
+
+@app.get("/lead/{lead_id}/success", response_class=HTMLResponse)
+def lead_payment_success(
+    lead_id: str,
+    session_id: Optional[str] = None,
+    provider_id: Optional[str] = None,
+) -> str:
+    """
+    Strona powrotu ze Stripe Checkout:
+    1. Weryfikuje płatność w Stripe (payment_status == 'paid') — w DRY_RUN akceptuje status 'sold'.
+    2. Odblokowuje kartę z danymi klienta, numerem telefonu i przyciskami Zadzwoń / WhatsApp.
+    """
+    lead = db.fetch_one("SELECT * FROM leads WHERE lead_id = ?", (lead_id,))
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found")
+
+    if lead["status"] != "sold":
+        if session_id and settings.stripe_secret_key:
+            session = verify_stripe_checkout_session(session_id)
+            meta = session.get("metadata") or {}
+            if session.get("payment_status") != "paid" or meta.get("lead_id") != lead_id:
+                raise HTTPException(status_code=402, detail="Pagamento ainda não confirmado no Stripe.")
+            buyer = provider_id or meta.get("provider_id") or "stripe_checkout"
+            db.execute(
+                "UPDATE leads SET status = 'sold', sold_to_provider_id = ? WHERE lead_id = ?",
+                (buyer, lead_id),
+            )
+            push_event_to_aws_webservice(
+                "lead_sold",
+                {"lead_id": lead_id, "provider_id": buyer, "stripe_session_id": session_id},
+            )
+            lead = db.fetch_one("SELECT * FROM leads WHERE lead_id = ?", (lead_id,))
+        else:
+            raise HTTPException(status_code=402, detail="Pagamento não confirmado.")
+
+    return _render_unlocked_contact_card(lead)
+
+
 @app.get("/lead/{lead_id}/buy", response_class=HTMLResponse)
 def lead_buy_teaser(lead_id: str, provider_id: Optional[str] = None) -> str:
     """Teaser leada bez numeru telefonu klienta + przycisk płatności (Stripe/DRY_RUN) + przekierowanie na mobile.serviceapp.mobi."""
@@ -279,42 +403,34 @@ def lead_buy_teaser(lead_id: str, provider_id: Optional[str] = None) -> str:
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found")
 
+    if lead["status"] == "sold":
+        return _render_unlocked_contact_card(lead)
+
     prof = PROFESSIONS.get(lead["service_category"])
     prof_label = prof.label_pt if prof else lead["service_category"]
-    download_link = f"{settings.serviceapp_download_url}?ref={lead_id}"
-    sold_banner = ""
+    download_link = f"{settings.serviceapp_download_url.rstrip('/')}/?ref={lead_id}"
     contact_box = f"""
       <form method="post" action="/lead/{lead_id}/checkout?provider_id={provider_id or ''}">
-        <button type="submit" style="width:100%;background:#2563eb;color:#fff;border:none;padding:15px;border-radius:8px;font-size:16px;font-weight:700;cursor:pointer;">
-          Pagar R$ {settings.lead_price_brl} e Liberar Contato {'(Simulação DRY_RUN)' if settings.dry_run else '(Stripe)'}
+        <button type="submit" style="width:100%;background:#1E7AFF;color:#fff;border:none;padding:15px;border-radius:14px;font-size:16px;font-weight:900;cursor:pointer;">
+          Pagar e Liberar Contato {'(Simulação DRY_RUN)' if settings.dry_run else '(Stripe)'}
         </button>
       </form>
     """
-    if lead["status"] == "sold":
-        sold_banner = '<div style="background:#dcfce7;color:#166534;padding:12px;border-radius:8px;margin-bottom:16px;"><strong>Contato liberado!</strong></div>'
-        contact_box = f"""
-          <div style="background:#f0fdf4;border:1px solid #86efac;padding:16px;border-radius:8px;">
-            <p><strong>Cliente:</strong> {lead['author_name']}</p>
-            <p><strong>Telefone / WhatsApp:</strong> {lead['author_phone'] or 'Disponível no perfil do autor'}</p>
-            <p><strong>Perfil de origem:</strong> {lead['author_url']}</p>
-          </div>
-        """
 
     return f"""<!DOCTYPE html>
 <html lang="pt-BR">
-<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;padding:24px;color:#111827;">
-  <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:28px;">
-    {sold_banner}
-    <div style="font-size:12px;color:#2563eb;font-weight:700;text-transform:uppercase;">ServiceApp • Pedido #{lead['lead_id'].upper()}</div>
+<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5FA;padding:24px;color:#0F1B2D;">
+  <div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #DCE8F7;border-radius:20px;padding:28px;">
+    <div style="font-size:12px;color:#1E7AFF;font-weight:900;text-transform:uppercase;">ServiceApp &bull; Pedido #{lead['lead_id'].upper()}</div>
     <h2 style="margin:6px 0 16px;">{prof_label} em {lead['neighborhood'] or lead['city']}</h2>
     <p><strong>Descrição:</strong> {lead['service_detail']}</p>
     <p><strong>Valor estimado:</strong> ~R$ {lead['estimated_value_brl']}</p>
     <p><strong>Urgência:</strong> {lead['urgency']}</p>
-    <hr style="border:none;border-top:1px solid #e5e7eb;margin:20px 0;"/>
+    <hr style="border:none;border-top:1px solid #EDF2F8;margin:20px 0;"/>
     {contact_box}
-    <div style="margin-top:20px;padding:16px;background:#ecfdf5;border-radius:10px;text-align:center;">
-      <p style="margin:0 0 10px;color:#065f46;font-size:14px;"><strong>Prefere receber este lead GRÁTIS?</strong> Baixe o ServiceApp e ganhe 3 leads grátis.</p>
-      <a href="{download_link}" style="display:inline-block;background:#059669;color:#fff;text-decoration:none;padding:12px 20px;border-radius:8px;font-weight:700;">
+    <div style="margin-top:20px;padding:16px;background:#EAF3FF;border-radius:14px;text-align:center;">
+      <p style="margin:0 0 10px;color:#0F1B2D;font-size:14px;"><strong>Prefere receber este lead GRÁTIS?</strong> Baixe o ServiceApp e ganhe 3 leads grátis.</p>
+      <a href="{download_link}" style="display:inline-block;background:#ffffff;color:#1E7AFF;border:2px solid #1E7AFF;text-decoration:none;padding:12px 20px;border-radius:12px;font-weight:900;">
         Baixar ServiceApp (mobile.serviceapp.mobi)
       </a>
     </div>

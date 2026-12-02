@@ -119,10 +119,19 @@ def test_fastapi_routes_redirect_to_mobile_serviceapp_and_checkout() -> None:
     assert r_teaser.status_code == 200
     assert "+55 11 99" not in r_teaser.text
 
-    # 3. Po checkout (DRY_RUN) telefon klienta zostaje odblokowany
+    # 3. Po checkout (DRY_RUN) otwiera się karta z telefonem i przyciskami Zadzwoń (tel:) + WhatsApp (wa.me)
     r_paid = client.post(f"/lead/{lead_id}/checkout")
     assert r_paid.status_code == 200
     assert "+55 11 99" in r_paid.text
+    assert "href=\"tel:+551199" in r_paid.text
+    assert "https://wa.me/551199" in r_paid.text
+    assert "LIGAR POR TELEFONE" in r_paid.text
+    assert "CHAMAR / LIGAR NO WHATSAPP" in r_paid.text
+
+    # 4. Strona /lead/{id}/success zwraca tę samą odblokowaną kartę dla opłaconego leada
+    r_succ = client.get(f"/lead/{lead_id}/success")
+    assert r_succ.status_code == 200
+    assert "PAGAMENTO CONFIRMADO" in r_succ.text
 
 
 def test_stripe_webhook_hmac_and_email_extractor() -> None:

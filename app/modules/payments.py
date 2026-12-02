@@ -85,8 +85,8 @@ def create_stripe_checkout_session(
     app_base = settings.serviceapp_download_url.rstrip("/") + "/"
     if is_public_backend:
         success_url = (
-            f"{settings.public_base_url}/lead/{lead['lead_id']}/buy"
-            f"?provider_id={provider_id or ''}&paid=1&session_id={{CHECKOUT_SESSION_ID}}"
+            f"{settings.public_base_url}/lead/{lead['lead_id']}/success"
+            f"?provider_id={provider_id or ''}&session_id={{CHECKOUT_SESSION_ID}}"
         )
         cancel_url = f"{settings.public_base_url}/lead/{lead['lead_id']}/buy?provider_id={provider_id or ''}&cancelled=1"
     else:
@@ -175,6 +175,24 @@ def verify_stripe_webhook_signature(
         return False, "signature_mismatch"
 
     return True, "ok"
+
+
+def verify_stripe_checkout_session(session_id: str) -> Dict[str, Any]:
+    """
+    Pobiera sesję ze Stripe API, aby natychmiast po powrocie z płatności potwierdzić
+    payment_status == 'paid' (bez czekania na opóźnienie webhooka).
+    """
+    if not settings.stripe_secret_key:
+        raise RuntimeError("STRIPE_SECRET_KEY is not configured")
+
+    resp = httpx.get(
+        f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+        auth=(settings.stripe_secret_key, ""),
+        timeout=10.0,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Stripe Session Verify error {resp.status_code}: {resp.text}")
+    return resp.json()
 
 
 def parse_stripe_event(payload: bytes) -> Dict[str, Any]:
