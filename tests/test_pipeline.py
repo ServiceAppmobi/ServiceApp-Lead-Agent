@@ -259,13 +259,15 @@ def test_freshness_filter_rejects_old_posts() -> None:
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     three_days_ago = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
-    thirty_days_ago = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d")
+    cur_ym = datetime.now(timezone.utc).strftime("%Y-%m")
+    ninety_days_ago = (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%d")
 
-    assert is_recent_post_date(today, max_age_days=7) is True
-    assert is_recent_post_date(three_days_ago, max_age_days=7) is True
-    assert is_recent_post_date(thirty_days_ago, max_age_days=7) is False
-    assert is_recent_post_date("2022-05-10", max_age_days=7) is False
-    assert is_recent_post_date(None, max_age_days=7) is False
+    assert is_recent_post_date(today, max_age_days=30) is True
+    assert is_recent_post_date(three_days_ago, max_age_days=30) is True
+    assert is_recent_post_date(cur_ym, max_age_days=30) is True
+    assert is_recent_post_date(ninety_days_ago, max_age_days=30) is False
+    assert is_recent_post_date("2022-05-10", max_age_days=30) is False
+    assert is_recent_post_date(None, max_age_days=30) is False
 
 
 

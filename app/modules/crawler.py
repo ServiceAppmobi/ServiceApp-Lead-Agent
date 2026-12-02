@@ -131,27 +131,37 @@ def crawl_free_web_saopaulo(db: Database, max_per_profession: int = 5) -> List[s
     return inserted_ids
 
 
-def is_recent_post_date(post_date_str: Optional[str], max_age_days: int = 7) -> bool:
-    """Sprawdza, czy data wpisu (YYYY-MM-DD) mieści się w ostatnich `max_age_days` dniach."""
+def is_recent_post_date(post_date_str: Optional[str], max_age_days: int = 30) -> bool:
+    """Sprawdza, czy data wpisu (YYYY-MM-DD lub YYYY-MM) mieści się w ostatnich `max_age_days` dniach."""
     if not post_date_str:
         return False
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", str(post_date_str))
-    if not m:
-        return False
-    try:
-        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
-    except ValueError:
-        return False
+    s = str(post_date_str).strip()
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(days=max_age_days + 1)
-    # Nie akceptuj starych postów sprzed > max_age_days ani błędnych dat daleko w przyszłości
-    return cutoff <= dt <= (now + timedelta(days=1))
+
+    m_full = re.search(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if m_full:
+        try:
+            dt = datetime(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)), tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        return cutoff <= dt <= (now + timedelta(days=1))
+
+    m_ym = re.search(r"(\d{4})-(\d{2})", s)
+    if m_ym:
+        try:
+            dt = datetime(int(m_ym.group(1)), int(m_ym.group(2)), 28, tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        return cutoff <= dt <= (now + timedelta(days=31))
+
+    return False
 
 
 def crawl_gemini_google_search_saopaulo(
     db: Database,
     max_per_profession: int = 5,
-    max_age_days: int = 7,
+    max_age_days: int = 30,
 ) -> List[str]:
     """
     Oficjalny crawler oparty o wbudowane narzędzie Google Search w Gemini API
