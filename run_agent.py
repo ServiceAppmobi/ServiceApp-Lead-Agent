@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 
 from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
@@ -22,6 +23,10 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.test_email.strip():
+        match = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", args.test_email)
+        if not match:
+            raise ValueError(f"Nieprawidłowy adres e-mail w --test-email: {args.test_email!r}")
+        clean_email = match.group(0).lower()
         sample_lead = {
             "lead_id": "lead_sp_test1",
             "service_category": "encanador",
@@ -35,7 +40,7 @@ def main() -> None:
         sample_provider = {
             "provider_id": "prov_test_owner",
             "name": "Paweł (Teste ServiceApp)",
-            "email": args.test_email.strip(),
+            "email": clean_email,
         }
         version, subject, html_body = render_email_step(
             email_id="eml_test_gh",
@@ -45,11 +50,11 @@ def main() -> None:
             distance_km=1.8,
             weekly_count=5,
         )
-        delivery = _dispatch_email(args.test_email.strip(), f"[TESTE] {subject}", html_body)
+        delivery = _dispatch_email(clean_email, f"[TESTE] {subject}", html_body)
         print(
             json.dumps(
                 {
-                    "to": args.test_email.strip(),
+                    "to": clean_email,
                     "subject_version": version,
                     "subject": f"[TESTE] {subject}",
                     "delivery_mode": delivery,
