@@ -2,9 +2,9 @@ name: ServiceApp Lead Agent (São Paulo 24/7)
 
 on:
   schedule:
-    # Pilotaż małej skali (São Paulo): co godzinę w godz. 8:00-20:00 czasu BRT (11:00-23:00 UTC)
-    # Zużywa ~200 min/mies. (10x poniżej darmowego limitu GitHub Actions)
-    - cron: "0 11-23 * * *"
+    # Pilotaż małej skali (São Paulo): co 2 godziny w godz. 8:00-20:00 BRT (11:00-23:00 UTC)
+    # 7 przebiegów/dzień x 5 zawodów = ~1050 zapytań/mies. (w 100% w darmowych 5000 Google Search!)
+    - cron: "0 11-23/2 * * *"
   workflow_dispatch:
     inputs:
       test_email:

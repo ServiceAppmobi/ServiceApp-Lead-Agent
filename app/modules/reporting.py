@@ -178,9 +178,43 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
     m = collect_report_metrics(db)
     e = m["emails"]
     l = m["leads"]
+    recent_leads = db.fetch_all(
+        """
+        SELECT lead_id, service_category, neighborhood, city, estimated_value_brl, status, service_detail, author_url
+        FROM leads
+        WHERE status != 'rejected'
+        ORDER BY created_at DESC
+        LIMIT 10
+        """
+    )
+    leads_list_html = ""
+    if recent_leads:
+        rows_html = ""
+        for item in recent_leads:
+            cfg = PROFESSIONS.get(item["service_category"])
+            prof_name = cfg.label_pt if cfg else item["service_category"]
+            loc = item["neighborhood"] or item["city"]
+            link_part = (
+                f' &bull; <a href="{item["author_url"]}" style="color:#1E7AFF;">źródło</a>'
+                if item.get("author_url")
+                else ""
+            )
+            rows_html += (
+                f'<tr style="border-bottom:1px solid #EDF2F8;">'
+                f'<td style="padding:8px 4px;"><strong>{prof_name}</strong> ({loc})<br/>'
+                f'<span style="font-size:12px;color:#4B5E77;">{item["service_detail"][:90]}{link_part}</span></td>'
+                f'<td align="right" style="padding:8px 4px;white-space:nowrap;">~R$ {item["estimated_value_brl"]}</td>'
+                f'</tr>'
+            )
+        leads_list_html = f"""
+        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Ostatnio znalezione leady w São Paulo</h3>
+        <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
+          {rows_html}
+        </table>"""
+
     subject = (
-        f"[Raport SP] Wysłane oferty: {e['total_sent']} | "
-        f"Opłacone: {l['sold']} | Klik Pobierz App: {e['clicked_download']}"
+        f"[Raport SP] Leady: {l['approved']} | Wysłane oferty: {e['total_sent']} | "
+        f"Opłacone: {l['sold']}"
     )
     html = f"""<!DOCTYPE html>
 <html lang="pl">
@@ -190,13 +224,15 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
     <h2 style="margin:0 0 6px;color:#1E7AFF;">Raport dzienny — ServiceApp Lead Agent (São Paulo)</h2>
     <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Tryb: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Wysłane oferty (maile łącznie)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Znalezione wpisy (łącznie)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Zatwierdzone leady (odrzucone: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Wysłane oferty (maile łącznie)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Otwarcia maili</td><td align="right"><strong>{e['opened']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Kliknięcia KUP (Stripe)</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Kliknięcia POBIERZ SERVICEAPP</td><td align="right"><strong>{e['clicked_download']}</strong></td></tr>
       <tr style="background:#EAF3FF;"><td><strong>Opłacone leady (dostali dane klienta)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
     </table>
+    {leads_list_html}
     <p style="margin:18px 0 0;font-size:12px;color:#6B7A90;">Pełna tabela (rozbicie na 5 zawodów + test A/B) znajduje się w zakładce <strong>Actions</strong> na GitHubie.</p>
   </div>
 </body>

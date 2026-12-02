@@ -35,7 +35,7 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
     if not lead.get("has_location"):
         return False, "missing_location"
 
-    if float(lead.get("confidence", 0.0)) <= 0.8:
+    if float(lead.get("confidence", 0.0)) < 0.75:
         return False, f"low_confidence:{lead.get('confidence')}"
 
     if int(lead.get("estimated_value_brl", 0)) < settings.min_estimated_value_brl:
