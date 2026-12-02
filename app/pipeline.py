@@ -8,6 +8,7 @@ from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
     crawl_demo_sao_paulo_batch,
     crawl_free_web_saopaulo,
+    crawl_gemini_google_search_saopaulo,
     crawl_public_reddit_saopaulo,
     seed_sao_paulo_providers,
 )
@@ -22,6 +23,7 @@ def run_full_cycle(
     load_demo: bool = False,
     crawl_reddit: bool = False,
     crawl_free_web: bool = False,
+    crawl_gemini_search: bool = False,
     ensure_seed_providers: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -48,6 +50,8 @@ def run_full_cycle(
     crawled_ids: List[str] = []
     if load_demo:
         crawled_ids.extend(crawl_demo_sao_paulo_batch(db))
+    if crawl_gemini_search:
+        crawled_ids.extend(crawl_gemini_google_search_saopaulo(db))
     if crawl_reddit:
         crawled_ids.extend(crawl_public_reddit_saopaulo(db))
     if crawl_free_web:

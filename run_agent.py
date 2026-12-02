@@ -20,6 +20,7 @@ def main() -> None:
         description="ServiceApp Lead Agent — standalone runner (AWS cron / GitHub Actions)."
     )
     parser.add_argument("--demo", action="store_true", help="Załaduj paczkę testową São Paulo")
+    parser.add_argument("--gemini-search", action="store_true", help="Szukaj realnych leadów SP przez Gemini Google Search")
     parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
     parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
@@ -80,6 +81,7 @@ def main() -> None:
     report["cycle"] = run_full_cycle(
         db,
         load_demo=args.demo,
+        crawl_gemini_search=args.gemini_search,
         crawl_reddit=args.reddit,
         crawl_free_web=args.free_web,
     )

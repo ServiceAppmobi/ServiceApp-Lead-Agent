@@ -68,8 +68,8 @@ jobs:
           else
             HOUR_UTC=$(date -u +%H)
             if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "23" ]; then
-              python run_agent.py --sync-aws --free-web --reddit --followups --report-email "$REPORT_EMAIL"
+              python run_agent.py --sync-aws --gemini-search --followups --report-email "$REPORT_EMAIL"
             else
-              python run_agent.py --sync-aws --free-web --reddit --followups
+              python run_agent.py --sync-aws --gemini-search --followups
             fi
           fi
