@@ -5,6 +5,11 @@ on:
     # Uruchamiany co 30 minut 24/7 (darmowy cron na GitHub Actions)
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      test_email:
+        description: "Opcjonalnie: wpisz swój e-mail, aby wysłać 1 próbnego maila przez Resend"
+        required: false
+        default: ""
 
 jobs:
   run-lead-agent:
@@ -42,4 +47,10 @@ jobs:
           TWILIO_AUTH_TOKEN: ${{ secrets.TWILIO_AUTH_TOKEN }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
           ENFORCE_SEND_HOURS: "true"
-        run: python run_agent.py --sync-aws --free-web --reddit --followups
+          TEST_EMAIL: ${{ inputs.test_email }}
+        run: |
+          if [ -n "$TEST_EMAIL" ]; then
+            python run_agent.py --test-email "$TEST_EMAIL"
+          else
+            python run_agent.py --sync-aws --free-web --reddit --followups
+          fi
