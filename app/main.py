@@ -18,6 +18,7 @@ from app.modules.payments import (
     verify_stripe_webhook_signature,
 )
 from app.modules.provider_discovery import discover_providers_free_web
+from app.modules.sender import _dispatch_email, render_email_step
 from app.pipeline import run_followup_sequence, run_full_cycle
 
 app = FastAPI(
@@ -129,6 +130,48 @@ def api_test_gemini(
 ) -> Dict[str, Any]:
     """Testuje na żywo moduł Cleaner AI (Gemini) na pojedynczym wpisie bez zapisu do bazy."""
     return test_clean_single_text(text)
+
+
+@app.post("/api/send-test-email")
+def api_send_test_email(
+    to_email: str = Query(..., description="Twój adres e-mail do testu dostarczalności"),
+    step: int = Query(default=1, ge=1, le=3, description="Krok sekwencji: 1, 2 lub 3"),
+) -> Dict[str, Any]:
+    """
+    Wysyła 1 prawdziwego próbnego maila (São Paulo PT-BR) wyłącznie na wskazany adres
+    przez Twoje Resend lub Outlook SMTP, nawet gdy globalnie DRY_RUN=true.
+    """
+    sample_lead = {
+        "lead_id": "lead_sp_test1",
+        "service_category": "encanador",
+        "service_detail": "Vazamento forte no cano embaixo da pia da cozinha em Pinheiros",
+        "city": "São Paulo",
+        "neighborhood": "Pinheiros",
+        "urgency": "urgente",
+        "language": "pt",
+        "estimated_value_brl": 350,
+    }
+    sample_provider = {
+        "provider_id": "prov_test_owner",
+        "name": "Paweł (Teste ServiceApp)",
+        "email": to_email.strip(),
+    }
+    version, subject, html_body = render_email_step(
+        email_id="eml_test_preview",
+        step=step,
+        lead=sample_lead,
+        provider=sample_provider,
+        distance_km=1.8,
+        weekly_count=5,
+    )
+    delivery = _dispatch_email(to_email.strip(), f"[TESTE] {subject}", html_body)
+    return {
+        "to": to_email.strip(),
+        "step": step,
+        "subject_version": version,
+        "subject": f"[TESTE] {subject}",
+        "delivery_mode": delivery,
+    }
 
 
 @app.post("/api/sync-aws-providers")

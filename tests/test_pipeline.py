@@ -203,4 +203,18 @@ def test_aws_dynamics_crm_payload_normalization() -> None:
     assert norm["source"] == "aws_dynamics_crm"
 
 
+def test_send_test_email_endpoint_safe_without_keys() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    client = TestClient(main_mod.app)
+    r = client.post("/api/send-test-email?to_email=test@serviceapp.mobi&step=1")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["to"] == "test@serviceapp.mobi"
+    assert body["subject"].startswith("[TESTE]")
+    assert body["delivery_mode"] == "dry_run_no_mail_credentials"
+
+
+
 
