@@ -6,6 +6,11 @@ import re
 
 from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
+from app.modules.reporting import (
+    render_markdown_report,
+    send_daily_email_report,
+    write_github_step_summary,
+)
 from app.modules.sender import _dispatch_email, render_email_step
 from app.pipeline import run_followup_sequence, run_full_cycle
 
@@ -20,6 +25,7 @@ def main() -> None:
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
     parser.add_argument("--followups", action="store_true", help="Wyślij zaległe Mail 2 (+24h) i Mail 3 (+72h)")
     parser.add_argument("--test-email", default="", help="Wyślij 1 próbnego maila na podany adres i zakończ")
+    parser.add_argument("--report-email", default="", help="Wyślij raport dzienny z wynikami na podany adres e-mail")
     args = parser.parse_args()
 
     if args.test_email.strip():
@@ -80,6 +86,14 @@ def main() -> None:
 
     if args.followups:
         report["followups"] = run_followup_sequence(db, force_test=False)
+
+    md_report = render_markdown_report(db)
+    write_github_step_summary(md_report)
+
+    if args.report_email.strip():
+        m_email = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", args.report_email)
+        if m_email:
+            report["daily_report_email"] = send_daily_email_report(db, m_email.group(0).lower())
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

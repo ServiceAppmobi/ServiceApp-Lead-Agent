@@ -236,6 +236,24 @@ def test_stripe_product_id_and_brl_formatting() -> None:
     assert format_currency_amount(1500, "eur") == "€ 15.00"
 
 
+def test_markdown_report_contains_sent_and_sold_counts() -> None:
+    from app.modules.reporting import render_markdown_report
+
+    db = _make_temp_db()
+    run_full_cycle(db, load_demo=True, crawl_reddit=False)
+    first_lead = db.fetch_one("SELECT lead_id FROM leads WHERE status = 'sent' LIMIT 1")
+    db.execute(
+        "UPDATE leads SET status = 'sold', sold_to_provider_id = 'prov_sp_enc_01' WHERE lead_id = ?",
+        (first_lead["lead_id"],),
+    )
+
+    md = render_markdown_report(db)
+    assert "Wysłane oferty (maile łącznie)" in md
+    assert "Opłacone leady (dostali dane klienta)" in md
+    assert first_lead["lead_id"] in md
+
+
+
 
 
 
