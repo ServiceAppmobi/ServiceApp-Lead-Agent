@@ -177,12 +177,14 @@ def crawl_gemini_google_search_saopaulo(db: Database, max_items: int = 10) -> Li
                 ),
             )
             raw_text = (resp.text or "").strip()
-    except Exception:
+    except Exception as exc:
+        print(f"[crawl_gemini_google_search_saopaulo] Gemini error: {type(exc).__name__}: {exc}")
         return inserted_ids
 
     # Wyciągnij tablicę JSON [...] nawet jeśli model owinął ją w ```json ... ```
     match = re.search(r"\[.*\]", raw_text, re.DOTALL)
     if not match:
+        print(f"[crawl_gemini_google_search_saopaulo] No JSON array found. Raw response: {raw_text[:400]}")
         return inserted_ids
 
     try:
