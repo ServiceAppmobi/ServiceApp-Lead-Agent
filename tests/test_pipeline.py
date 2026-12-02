@@ -387,9 +387,14 @@ def test_word_truncation_and_prod_no_fake_seed_and_sync_lead() -> None:
         "author_phone": "+55 11 98888-7777",
         "status": "sent",
     }
-    r_sync = client.post("/api/sync/lead", json=sync_payload)
-    assert r_sync.status_code == 200
-    assert r_sync.json()["synced"] is True
+    prev_token = settings.cron_sync_token
+    settings.cron_sync_token = ""
+    try:
+        r_sync = client.post("/api/sync/lead", json=sync_payload)
+        assert r_sync.status_code == 200
+        assert r_sync.json()["synced"] is True
+    finally:
+        settings.cron_sync_token = prev_token
 
     r_buy = client.get("/lead/lead_gh_sync_1/buy")
     assert r_buy.status_code == 200
@@ -399,6 +404,52 @@ def test_word_truncation_and_prod_no_fake_seed_and_sync_lead() -> None:
     assert r_paid.status_code == 200
     assert "Mariana Silva" in r_paid.text
     assert "+55 11 98888-7777" in r_paid.text
+
+
+def test_sync_lead_requires_cron_sync_token() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import settings
+
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+    payload = {
+        "lead_id": "lead_sync_auth_1",
+        "raw_post_id": "raw_sync_auth_1",
+        "service_category": "eletricista",
+        "service_detail": "Troca de disjuntor em Moema",
+        "city": "São Paulo",
+        "neighborhood": "Moema",
+        "estimated_value_brl": 280,
+        "author_name": "Carlos Souza",
+        "author_phone": "+55 11 97777-6666",
+        "status": "sent",
+    }
+
+    prev_token = settings.cron_sync_token
+    settings.cron_sync_token = "test_secret_sync_token_123"
+    try:
+        r_missing = client.post("/api/sync/lead", json=payload)
+        assert r_missing.status_code == 403
+
+        r_wrong = client.post(
+            "/api/sync/lead",
+            json=payload,
+            headers={"X-Sync-Token": "wrong_token"},
+        )
+        assert r_wrong.status_code == 403
+
+        r_valid = client.post(
+            "/api/sync/lead",
+            json=payload,
+            headers={"X-Sync-Token": "test_secret_sync_token_123"},
+        )
+        assert r_valid.status_code == 200
+        assert r_valid.json()["synced"] is True
+        assert r_valid.json()["lead_id"] == "lead_sync_auth_1"
+    finally:
+        settings.cron_sync_token = prev_token
+
 
 
 
