@@ -100,7 +100,7 @@ def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
 
     all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
     all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
-    all_intent_phrases.extend(("recommend", "anyone know", "need a ", "looking for"))
+    all_intent_phrases.extend(("anyone recommend", "recommend a ", "recommend an ", "anyone know", "need a ", "need an ", "looking for"))
     if not any(phrase in lower_text for phrase in all_intent_phrases):
         return False
 
@@ -648,10 +648,18 @@ _BLUESKY_NEWS_DOMAINS = (
 
 _BLUESKY_INTENT_EXTRA = (
     "indicasky",
-    "indica",
+    "alguém indica",
+    "alguem indica",
+    "para indicar",
+    "pra indicar",
+    "indicar um",
+    "indicar uma",
     "indicação",
     "indicacao",
-    "recomenda",
+    "alguém recomenda",
+    "alguem recomenda",
+    "recomenda um",
+    "recomenda uma",
     "recomendação",
     "recomendacao",
     "alguém tem",
@@ -672,6 +680,16 @@ _BLUESKY_SELF_PROMO_MARKERS = (
     "faco orcamento",
     "chame no zap",
     "solicite orçamento",
+    "solicite orcamento",
+    "aluga o equipamento",
+    "alugamos",
+    "24 horas aluga",
+    "oferecemos",
+    "entre em contato",
+    "atendemos em",
+    "conta de luz",
+    "quando o veterinário indica",
+    "quando o veterinario indica",
 )
 
 _BLUESKY_ENGLISH_SERVICE_TERMS = (

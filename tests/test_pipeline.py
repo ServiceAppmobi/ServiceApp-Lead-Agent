@@ -771,6 +771,30 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
         settings.serper_api_key = prev_serper
 
 
+def test_cleaner_recognizes_sp_abbreviation_and_rejects_company_ads() -> None:
+    from app.modules.cleaner import _clean_with_heuristic
+
+    req_sp = _clean_with_heuristic("INDICASKY Alguém tem encanador firmeza na cidade de SP para indicar?")
+    assert req_sp.has_location is True
+    assert req_sp.city == "São Paulo"
+    assert req_sp.service_category == "encanador"
+    assert req_sp.is_buy_intent is True
+    assert req_sp.is_spam is False
+
+    ad_vet = _clean_with_heuristic(
+        "Quando o veterinário indica oxigênio em casa, a Oxigênio 24 horas aluga o equipamento"
+    )
+    assert ad_vet.is_spam is True
+    assert ad_vet.is_buy_intent is False
+
+    chatter = _clean_with_heuristic("Preciso ter como pagar a conta de luz de um ar condicionado em SP")
+    assert chatter.is_buy_intent is False
+
+    other_city = _clean_with_heuristic("Alguém indica eletricista no Centro de Curitiba?")
+    assert other_city.has_location is False
+
+
+
 
 
 

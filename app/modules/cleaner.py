@@ -17,6 +17,7 @@ Regras rigorosas:
 3. Se o post for propaganda de alguém OFERECENDO serviço (ex: "faço serviços", "promoção", "orçamento grátis"), marque is_spam=true e is_buy_intent=false.
 4. Estime estimated_value_brl em Reais (BRL) de forma realista para São Paulo. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
 5. Extraia o bairro de São Paulo em neighborhood se estiver no texto (ex: Pinheiros, Moema, Itaim Bibi, Jardins, Vila Mariana, Vila Madalena, Paulista, Tatuapé, Santana, Mooca, etc.).
+6. Trate abreviações como "SP", "cidade de SP", "Sampa", "Zona Sul/Norte/Leste/Oeste" como city="São Paulo" e has_location=true. Posts de empresas alugando/anunciando equipamentos ou reclamações genéricas (ex: "conta de luz") devem ter is_buy_intent=false.
 """
 
 
@@ -100,10 +101,24 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
         "promocao",
         "faço serviços",
         "faco servicos",
+        "faço orçamento",
+        "faco orcamento",
         "orçamento grátis",
         "orcamento gratis",
+        "solicite orçamento",
+        "solicite orcamento",
         "ofereço serviços",
+        "ofereco servicos",
         "trabalho como",
+        "aluga o equipamento",
+        "alugamos",
+        "24 horas aluga",
+        "oferecemos",
+        "entre em contato",
+        "chame no zap",
+        "atendemos em",
+        "eu recomendo",
+        "vagas de emprego",
     )
     is_spam = any(m in low for m in spam_markers)
 
@@ -128,13 +143,29 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
             category = slug
 
     # 3. Wykrycie dzielnicy (bairro) i miasta
+    has_explicit_sp = any(
+        t in low
+        for t in (
+            "são paulo",
+            "sao paulo",
+            "sampa",
+            "zona sul",
+            "zona oeste",
+            "zona leste",
+            "zona norte",
+            "abc paulista",
+        )
+    ) or bool(re.search(r"\bsp\b", low))
+
     neighborhood = ""
     for name in SAO_PAULO_NEIGHBORHOODS:
+        if name.lower() == "centro" and not has_explicit_sp:
+            continue
         if name.lower() in low:
             neighborhood = name
             break
 
-    has_sp = ("são paulo" in low or "sao paulo" in low or bool(neighborhood))
+    has_sp = has_explicit_sp or bool(neighborhood)
     city = "São Paulo" if has_sp else ""
 
     # 4. Wykrycie pilności
@@ -171,7 +202,14 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
     if len(detail) > 140:
         detail = detail[:137].rstrip() + "..."
 
-    is_buy_intent = (not is_spam) and (category != "outro")
+    non_request_markers = (
+        "conta de luz",
+        "volto a morar",
+        "quando o veterinário indica",
+        "quando o veterinario indica",
+    )
+    is_chatter = any(m in low for m in non_request_markers)
+    is_buy_intent = (not is_spam) and (not is_chatter) and (category != "outro")
     confidence = 0.93 if (is_buy_intent and has_sp) else (0.20 if is_spam else 0.55)
 
     return CleanedLeadSchema(
