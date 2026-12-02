@@ -67,10 +67,23 @@ def render_email_step(
     val_brl = int(lead.get("estimated_value_brl") or 300)
     price_brl = settings.lead_price_brl
 
-    buy_url = f"{settings.public_base_url}/track/click/{email_id}?target=buy"
-    download_url = f"{settings.public_base_url}/track/click/{email_id}?target=download"
-    unsub_url = f"{settings.public_base_url}/unsubscribe/{provider['provider_id']}"
-    open_pixel = f"{settings.public_base_url}/track/open/{email_id}.gif"
+    is_public_backend = (
+        settings.public_base_url.startswith("https://")
+        and "127.0.0.1" not in settings.public_base_url
+        and "localhost" not in settings.public_base_url
+    )
+
+    if is_public_backend:
+        buy_url = f"{settings.public_base_url}/track/click/{email_id}?target=buy"
+        download_url = f"{settings.public_base_url}/track/click/{email_id}?target=download"
+        unsub_url = f"{settings.public_base_url}/unsubscribe/{provider['provider_id']}"
+        open_pixel_html = f'<img src="{settings.public_base_url}/track/open/{email_id}.gif" width="1" height="1" alt="" style="display:none;" />'
+    else:
+        base_app = settings.serviceapp_download_url.rstrip("/") + "/"
+        buy_url = f"{base_app}?ref={lead['lead_id']}&action=buy&pid={provider['provider_id']}"
+        download_url = f"{base_app}?ref={lead['lead_id']}&pid={provider['provider_id']}"
+        unsub_url = f"mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp%20({provider['email']})"
+        open_pixel_html = ""
 
     if step == 1:
         version = _choose_ab_version(lead["lead_id"], provider["provider_id"])
@@ -141,7 +154,7 @@ def render_email_step(
       <a href="{unsub_url}" style="color: #6b7280;">Clique aqui para descadastrar</a>.<br/>
       Equipe ServiceApp • mobile.serviceapp.mobi
     </p>
-    <img src="{open_pixel}" width="1" height="1" alt="" style="display:none;" />
+    {open_pixel_html}
   </div>
 </body>
 </html>"""
@@ -170,7 +183,7 @@ def render_email_step(
     <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
       <a href="{unsub_url}" style="color: #6b7280;">Descadastrar deste tipo de alerta</a> • Equipe ServiceApp
     </p>
-    <img src="{open_pixel}" width="1" height="1" alt="" style="display:none;" />
+    {open_pixel_html}
   </div>
 </body>
 </html>"""
@@ -198,7 +211,7 @@ def render_email_step(
     <p style="font-size: 12px; color: #9ca3af; margin-top: 24px; text-align: center;">
       <a href="{unsub_url}" style="color: #6b7280;">Descadastrar</a> • Equipe ServiceApp
     </p>
-    <img src="{open_pixel}" width="1" height="1" alt="" style="display:none;" />
+    {open_pixel_html}
   </div>
 </body>
 </html>"""

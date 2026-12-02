@@ -37,12 +37,13 @@ def test_full_sao_paulo_5_professions_pipeline() -> None:
     assert len(result["emails_sent"]) >= 12
     assert any(s["reason"] == "provider_daily_limit_reached" for s in result["skipped_providers"])
 
-    # Sprawdź, że wszystkie maile zawierają link do mobile.serviceapp.mobi (przez tracker) i stopkę wypisania
+    # Sprawdź, że wszystkie maile zawierają bezpośredni link do mobile.serviceapp.mobi i stopkę wypisania
     emails = db.fetch_all("SELECT * FROM sent_emails")
     assert len(emails) == len(result["emails_sent"])
     for e in emails:
-        assert "/track/click/" in e["html_body"]
-        assert "/unsubscribe/" in e["html_body"]
+        assert "https://mobile.serviceapp.mobi/" in e["html_body"]
+        assert "127.0.0.1" not in e["html_body"]
+        assert "Descadastrar" in e["html_body"] or "descadastrar" in e["html_body"]
         assert "BAIXAR SERVICEAPP" in e["html_body"]
         assert "COMPRAR DADOS DE CONTATO" in e["html_body"]
 
