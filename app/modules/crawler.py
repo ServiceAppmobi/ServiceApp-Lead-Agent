@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Dict, List
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -130,11 +131,33 @@ def crawl_free_web_saopaulo(db: Database, max_per_profession: int = 5) -> List[s
     return inserted_ids
 
 
-def crawl_gemini_google_search_saopaulo(db: Database, max_per_profession: int = 5) -> List[str]:
+def is_recent_post_date(post_date_str: Optional[str], max_age_days: int = 7) -> bool:
+    """Sprawdza, czy data wpisu (YYYY-MM-DD) mieści się w ostatnich `max_age_days` dniach."""
+    if not post_date_str:
+        return False
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", str(post_date_str))
+    if not m:
+        return False
+    try:
+        dt = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=max_age_days + 1)
+    # Nie akceptuj starych postów sprzed > max_age_days ani błędnych dat daleko w przyszłości
+    return cutoff <= dt <= (now + timedelta(days=1))
+
+
+def crawl_gemini_google_search_saopaulo(
+    db: Database,
+    max_per_profession: int = 5,
+    max_age_days: int = 7,
+) -> List[str]:
     """
     Oficjalny crawler oparty o wbudowane narzędzie Google Search w Gemini API
     (5 000 darmowych zapytań/miesiąc na Gemini 3+, brak blokad 403).
-    Wykonuje osobne, celowane wyszukiwanie dla KAŻDEGO z 5 zawodów w São Paulo.
+    Wykonuje osobne, celowane wyszukiwanie dla KAŻDEGO z 12 klastrów w São Paulo
+    z twardym filtrem świeżości (wyłącznie ostatnie `max_age_days` dni).
     """
     inserted_ids: List[str] = []
     if not settings.gemini_api_key:
@@ -147,20 +170,26 @@ def crawl_gemini_google_search_saopaulo(db: Database, max_per_profession: int = 
         print(f"[crawl_gemini_google_search_saopaulo] Client init error: {exc}")
         return inserted_ids
 
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+
     for slug, cfg in PROFESSIONS.items():
         kw_sample = ", ".join(cfg.keywords_pt[:5])
         prompt = (
-            f"Use Google Search to find public posts, Reddit threads (e.g. r/saopaulo), forum questions, "
-            f"Facebook public posts, or classifieds from people in São Paulo, Brazil who are LOOKING FOR "
-            f"a {cfg.label_pt} ({slug}). "
-            f"Search Portuguese queries like: 'procuro {cfg.label_pt.lower()} São Paulo', "
-            f"'alguém indica {cfg.label_pt.lower()} São Paulo', 'indicação {cfg.label_pt.lower()} São Paulo', "
-            f"or related terms ({kw_sample}). "
-            f"EXCLUDE ads from companies offering services — return ONLY posts where a customer wants to hire or asks for recommendations. "
+            f"Today is {today_str}. Use Google Search with the date operator `after:{cutoff_str}` to find ONLY FRESH, RECENT "
+            f"public posts (published between {cutoff_str} and {today_str} — NEVER older than {max_age_days} days!) "
+            f"from people in São Paulo, Brazil who are LOOKING FOR a {cfg.label_pt} ({slug}). "
+            f"Use queries like: `procuro {cfg.label_pt.lower()} São Paulo after:{cutoff_str}` or "
+            f"`indicação {cfg.label_pt.lower()} São Paulo after:{cutoff_str}` or ({kw_sample}). "
+            f"STRICT RULES: "
+            f"1) EXCLUDE any post older than {cutoff_str} (no 2019/2020/2021/2022/2023/2024/2025 threads!). "
+            f"2) EXCLUDE ads from companies offering services — include ONLY real customer requests. "
+            f"3) Every item MUST include exact `post_date` in YYYY-MM-DD format. If date is unknown or older than {cutoff_str}, OMIT it. "
             f"Return ONLY a JSON array (up to {max_per_profession} items) with keys: "
-            f'[{{"source": "site/forum", "text": "customer request in Portuguese mentioning São Paulo and neighborhood if available", '
+            f'[{{"source": "site/forum", "post_date": "YYYY-MM-DD", "text": "customer request in Portuguese mentioning São Paulo and neighborhood if available", '
             f'"author_name": "author or Cliente SP", "author_url": "exact public URL", "language": "pt"}}]. '
-            f"If none found, return []."
+            f"If no fresh posts from the last {max_age_days} days exist, return []."
         )
 
         try:
@@ -203,11 +232,15 @@ def crawl_gemini_google_search_saopaulo(db: Database, max_per_profession: int = 
         for item in items[:max_per_profession]:
             if not isinstance(item, dict):
                 continue
+            post_date = item.get("post_date")
+            if not is_recent_post_date(post_date, max_age_days=max_age_days):
+                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Skipped stale/undated post: date={post_date!r}")
+                continue
             text = str(item.get("text") or "").strip()
             if len(text) < 15:
                 continue
             post = RawPostIn(
-                source=f"Gemini GoogleSearch ({slug}): {str(item.get('source') or 'Web SP')[:50]}",
+                source=f"Gemini GoogleSearch ({slug}, {post_date}): {str(item.get('source') or 'Web SP')[:45]}",
                 text=text[:1000],
                 author_name=str(item.get("author_name") or "Cliente SP")[:80],
                 author_url=str(item.get("author_url") or "")[:300],
