@@ -13,6 +13,7 @@ from app.modules.crawler import (
     crawl_gemini_google_search_saopaulo,
     crawl_google_news_rss_saopaulo,
     crawl_public_reddit_saopaulo,
+    crawl_threads_saopaulo,
     seed_sao_paulo_providers,
 )
 from app.modules.matcher import match_providers_for_lead
@@ -30,6 +31,7 @@ def run_full_cycle(
     crawl_gemini_search: bool = False,
     crawl_google_news_rss: bool = False,
     crawl_bluesky: bool = False,
+    crawl_threads: bool = False,
     ensure_seed_providers: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -63,6 +65,8 @@ def run_full_cycle(
         crawled_ids.extend(crawl_google_news_rss_saopaulo(db))
     if crawl_bluesky:
         crawled_ids.extend(crawl_bluesky_saopaulo(db))
+    if crawl_threads:
+        crawled_ids.extend(crawl_threads_saopaulo(db))
     if crawl_reddit:
         crawled_ids.extend(crawl_public_reddit_saopaulo(db))
     if crawl_free_web:

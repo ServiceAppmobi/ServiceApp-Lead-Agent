@@ -57,6 +57,10 @@ jobs:
           STRIPE_PRODUCT_ID: ${{ secrets.STRIPE_PRODUCT_ID || 'prod_ScqCtPDg6FFrTI' }}
           PUBLIC_BASE_URL: ${{ secrets.PUBLIC_BASE_URL || 'https://leads.serviceapp.mobi' }}
           CRON_SYNC_TOKEN: ${{ secrets.CRON_SYNC_TOKEN }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
           MAX_DAILY_EMAILS: ${{ secrets.MAX_DAILY_EMAILS || '50' }}
           MAX_PROVIDERS_PER_LEAD: "3"
@@ -71,8 +75,8 @@ jobs:
           if [ -z "$TEST_EMAIL" ] || [ "$SEND_REPORT_NOW" = "true" ]; then
             HOUR_UTC=$(date -u +%H)
             if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "21" ]; then
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --followups --report-email "$REPORT_EMAIL"
+              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups --report-email "$REPORT_EMAIL"
             else
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --followups
+              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups
             fi
           fi

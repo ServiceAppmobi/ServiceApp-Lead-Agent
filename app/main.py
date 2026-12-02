@@ -302,9 +302,10 @@ def api_add_provider(prov: ProviderIn) -> Dict[str, Any]:
 @app.post("/api/run-cycle")
 def api_run_cycle(
     load_demo: bool = Query(default=True, description="Załaduj paczkę testową 9 wpisów z São Paulo"),
-    crawl_reddit: bool = Query(default=False, description="Pobierz aktualne wpisy z r/saopaulo"),
+    crawl_reddit: bool = Query(default=False, description="Pobierz aktualne wpisy z r/saopaulo, r/brasil, r/AskBrazil, r/expats"),
     crawl_free_web: bool = Query(default=False, description="Uruchom darmowy własny crawler dla 5 zawodów w SP"),
     crawl_bluesky: bool = Query(default=False, description="Przeszukaj publiczne posty Bluesky dla São Paulo"),
+    crawl_threads: bool = Query(default=False, description="Przeszukaj publiczne posty Threads (threads.com/threads.net) dla São Paulo"),
 ) -> Dict[str, Any]:
     return run_full_cycle(
         db,
@@ -312,6 +313,7 @@ def api_run_cycle(
         crawl_reddit=crawl_reddit,
         crawl_free_web=crawl_free_web,
         crawl_bluesky=crawl_bluesky,
+        crawl_threads=crawl_threads,
     )
 
 

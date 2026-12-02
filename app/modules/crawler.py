@@ -67,41 +67,215 @@ def crawl_demo_sao_paulo_batch(db: Database) -> List[str]:
     return inserted_ids
 
 
-def crawl_public_reddit_saopaulo(db: Database, limit: int = 25) -> List[str]:
-    """
-    Opcjonalny live crawler na publiczny feed r/saopaulo (bez logowania).
-    Filtruje wpisy zawierające słowa kluczowe intencji zakupowej (Procuro / Preciso / Alguém indica).
-    """
-    inserted_ids: List[str] = []
-    all_keywords = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
-    url = f"https://www.reddit.com/r/saopaulo/new.json?limit={limit}"
+_REDDIT_SUBREDDITS = ("saopaulo", "brasil", "AskBrazil", "expats")
+
+_REDDIT_GLOBAL_QUERIES = (
+    ("eletricista São Paulo", "pt"),
+    ("encanador São Paulo", "pt"),
+    ("diarista São Paulo", "pt"),
+    ("ar condicionado São Paulo", "pt"),
+    ("pintor pedreiro São Paulo", "pt"),
+    ("indica São Paulo", "pt"),
+    ("looking for São Paulo", "en"),
+)
+
+_REDDIT_PULLPUSH_QUERIES = (
+    ("saopaulo", "indica"),
+    ("saopaulo", "eletricista"),
+    ("saopaulo", "encanador"),
+    ("saopaulo", "diarista"),
+    ("brasil", "Sao Paulo"),
+    ("expats", "Sao Paulo"),
+)
+
+
+def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
+    """Sprawdza, czy tekst zawiera intencję zakupową, słowo kluczowe usługi oraz (opcjonalnie) lokalizację SP."""
+    if len((text or "").strip()) < 15:
+        return False
+
+    lower_text = text.lower()
+    if any(promo in lower_text for promo in _BLUESKY_SELF_PROMO_MARKERS):
+        return False
+
+    all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
+    all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
+    all_intent_phrases.extend(("recommend", "anyone know", "need a ", "looking for"))
+    if not any(phrase in lower_text for phrase in all_intent_phrases):
+        return False
+
+    all_service_keywords = [
+        kw.lower() for cfg in PROFESSIONS.values() for kw in cfg.keywords_pt
+    ]
+    all_service_keywords.extend(_BLUESKY_ENGLISH_SERVICE_TERMS)
+    if not any(kw in lower_text for kw in all_service_keywords):
+        return False
+
+    if not require_geo:
+        return True
+
+    neighborhood_terms = [
+        n.lower() for n in SAO_PAULO_NEIGHBORHOODS.keys() if n.lower() != "centro"
+    ]
+    neighborhood_terms.extend(("centro de são paulo", "centro de sao paulo", "centro sp"))
+    return (
+        any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
+        or bool(re.search(r"\bsp\b", lower_text))
+        or any(nb in lower_text for nb in neighborhood_terms)
+    )
+
+
+def _search_brave_web(query: str, max_results: int = 10, freshness: str = "pm") -> List[Dict[str, str]]:
+    if not settings.brave_search_api_key:
+        return []
     try:
         resp = httpx.get(
-            url,
-            headers={"User-Agent": "ServiceAppLeadAgent/0.1 (SaoPauloPilot)"},
-            timeout=6.0,
+            "https://api.search.brave.com/res/v1/web/search",
+            params={
+                "q": query,
+                "count": max_results,
+                "freshness": freshness,
+                "country": "BR",
+            },
+            headers={
+                "Accept": "application/json",
+                "X-Subscription-Token": settings.brave_search_api_key,
+            },
+            timeout=10.0,
         )
-        resp.raise_for_status()
-        children = resp.json().get("data", {}).get("children", [])
+        if resp.status_code != 200:
+            return []
+        results = resp.json().get("web", {}).get("results", [])
+        hits: List[Dict[str, str]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            hits.append(
+                {
+                    "title": str(item.get("title") or "").strip(),
+                    "snippet": str(item.get("description") or "").strip(),
+                    "url": str(item.get("url") or "").strip(),
+                }
+            )
+        return hits
     except Exception:
-        return inserted_ids
+        return []
 
-    for child in children:
-        data = child.get("data", {})
-        title = data.get("title", "")
-        body = data.get("selftext", "")
-        full_text = f"{title}. {body}".strip()
-        lower_text = full_text.lower()
-        if not any(kw in lower_text for kw in all_keywords):
+
+def _search_serper_web(query: str, max_results: int = 10, tbs: str = "qdr:m") -> List[Dict[str, str]]:
+    if not settings.serper_api_key:
+        return []
+    try:
+        resp = httpx.post(
+            "https://google.serper.dev/search",
+            headers={
+                "X-API-KEY": settings.serper_api_key,
+                "Content-Type": "application/json",
+            },
+            json={
+                "q": query,
+                "gl": "br",
+                "hl": "pt-br",
+                "tbs": tbs,
+                "num": max_results,
+            },
+            timeout=10.0,
+        )
+        if resp.status_code != 200:
+            return []
+        results = resp.json().get("organic", [])
+        hits: List[Dict[str, str]] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            hits.append(
+                {
+                    "title": str(item.get("title") or "").strip(),
+                    "snippet": str(item.get("snippet") or "").strip(),
+                    "url": str(item.get("link") or "").strip(),
+                }
+            )
+        return hits
+    except Exception:
+        return []
+
+
+def _get_reddit_oauth_token() -> str:
+    if not (settings.reddit_client_id and settings.reddit_client_secret):
+        return ""
+    try:
+        resp = httpx.post(
+            "https://www.reddit.com/api/v1/access_token",
+            auth=(settings.reddit_client_id, settings.reddit_client_secret),
+            data={"grant_type": "client_credentials"},
+            headers={"User-Agent": "python:serviceapp-lead-agent:v1.0 (by /u/serviceapp_sp)"},
+            timeout=8.0,
+        )
+        if resp.status_code != 200:
+            return ""
+        return str(resp.json().get("access_token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _ingest_reddit_items(
+    db: Database,
+    items: List[Dict[str, Any]],
+    seen_keys: set[str],
+    cutoff_ts: float,
+    default_sub: str = "",
+) -> List[str]:
+    inserted_ids: List[str] = []
+    for d in items:
+        if not isinstance(d, dict):
             continue
-        author = data.get("author", "redditor")
-        permalink = data.get("permalink", "")
+        permalink = str(d.get("permalink") or "").strip()
+        post_id = str(d.get("id") or "").strip()
+        dedup_key = permalink or post_id
+        if dedup_key and dedup_key in seen_keys:
+            continue
+        if dedup_key:
+            seen_keys.add(dedup_key)
+
+        created_utc = d.get("created_utc")
+        if created_utc is not None:
+            try:
+                if float(created_utc) < cutoff_ts:
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        title = str(d.get("title") or "").strip()
+        body = str(d.get("selftext") or "").strip()
+        if body in ("[deleted]", "[removed]"):
+            body = ""
+        full_text = f"{title}. {body}".strip(". ").strip()
+
+        sub = str(d.get("subreddit") or default_sub or "").strip()
+        require_geo = sub.lower() != "saopaulo"
+        if not _matches_sp_service_request(full_text, require_geo=require_geo):
+            continue
+
+        lower_text = full_text.lower()
+        is_en = sub.lower() in ("expats", "askbrazil") or any(
+            t in lower_text for t in ("looking for", "anyone recommend", "electrician", "plumber")
+        )
+        lang = "en" if is_en else "pt"
+
+        author = str(d.get("author") or "redditor").strip() or "redditor"
+        if permalink and not permalink.startswith("http"):
+            author_url = f"https://reddit.com{permalink}"
+        elif permalink:
+            author_url = permalink
+        else:
+            author_url = f"https://reddit.com/u/{author}"
+
         post = RawPostIn(
-            source="Reddit r/saopaulo",
+            source=f"Reddit r/{sub or 'search'}",
             text=full_text[:1000],
-            author_name=author,
-            author_url=f"https://reddit.com{permalink}" if permalink else f"https://reddit.com/u/{author}",
-            language="pt",
+            author_name=author[:80],
+            author_url=author_url[:300],
+            language=lang,
         )
         res = ingest_raw_post(db, post)
         if res["inserted"]:
@@ -109,15 +283,117 @@ def crawl_public_reddit_saopaulo(db: Database, limit: int = 25) -> List[str]:
     return inserted_ids
 
 
+def crawl_public_reddit_saopaulo(
+    db: Database,
+    limit: int = 25,
+    max_age_days: int = 14,
+) -> List[str]:
+    """
+    Rozszerzony crawler Reddit:
+    - Subreddity: r/saopaulo, r/brasil, r/AskBrazil, r/expats
+    - Globalne wyszukiwanie fraz dla São Paulo
+    - OAuth2 (`oauth.reddit.com`), jeśli podano `REDDIT_CLIENT_ID`/`SECRET`,
+      lub publiczny JSON z automatycznym fallbackiem na PullPush API przy blokadzie 403/429.
+    """
+    inserted_ids: List[str] = []
+    seen_keys: set[str] = set()
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
+
+    token = _get_reddit_oauth_token()
+    ua = "python:serviceapp-lead-agent:v1.0 (by /u/serviceapp_sp)"
+    headers = {"User-Agent": ua}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+        base_url = "https://oauth.reddit.com"
+        suffix = ""
+    else:
+        base_url = "https://www.reddit.com"
+        suffix = ".json"
+
+    direct_fetched = 0
+    blocked_count = 0
+
+    for sub in _REDDIT_SUBREDDITS:
+        try:
+            resp = httpx.get(
+                f"{base_url}/r/{sub}/new{suffix}",
+                params={"limit": limit},
+                headers=headers,
+                timeout=8.0,
+            )
+            if resp.status_code in (403, 429):
+                blocked_count += 1
+                continue
+            if resp.status_code != 200:
+                continue
+            children = resp.json().get("data", {}).get("children", [])
+            direct_fetched += len(children)
+            items = [c.get("data", {}) for c in children if isinstance(c, dict)]
+            inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts, default_sub=sub))
+        except Exception:
+            continue
+
+    for query_str, _lang in _REDDIT_GLOBAL_QUERIES:
+        try:
+            resp = httpx.get(
+                f"{base_url}/search{suffix}",
+                params={"q": query_str, "sort": "new", "t": "month", "limit": min(limit, 25)},
+                headers=headers,
+                timeout=8.0,
+            )
+            if resp.status_code in (403, 429):
+                blocked_count += 1
+                continue
+            if resp.status_code != 200:
+                continue
+            children = resp.json().get("data", {}).get("children", [])
+            direct_fetched += len(children)
+            items = [c.get("data", {}) for c in children if isinstance(c, dict)]
+            inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts))
+        except Exception:
+            continue
+
+    if not token and blocked_count > 0 and direct_fetched == 0:
+        for sub, term in _REDDIT_PULLPUSH_QUERIES:
+            try:
+                resp = httpx.get(
+                    "https://api.pullpush.io/reddit/search/submission/",
+                    params={
+                        "subreddit": sub,
+                        "q": term,
+                        "after": int(cutoff_ts),
+                        "sort": "desc",
+                        "sort_type": "created_utc",
+                        "size": 15,
+                    },
+                    headers={"User-Agent": ua},
+                    timeout=8.0,
+                )
+                if resp.status_code != 200:
+                    continue
+                items = resp.json().get("data", [])
+                if isinstance(items, list):
+                    inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts, default_sub=sub))
+            except Exception:
+                continue
+
+    return inserted_ids
+
+
 def crawl_free_web_saopaulo(db: Database, max_per_profession: int = 5) -> List[str]:
     """
-    100% darmowy własny crawler na serwer AWS lub GitHub Actions (zero abonamentów).
-    Przeszukuje publiczne ogłoszenia i fora dla 5 zawodów w São Paulo.
+    Crawler webowy dla zawodów w São Paulo: korzysta z Brave Search API lub Serper.dev,
+    jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML.
     """
     inserted_ids: List[str] = []
     for slug, cfg in PROFESSIONS.items():
         query = f'("procuro" OR "preciso" OR "alguém indica") "{cfg.label_pt.lower()}" "São Paulo"'
-        hits = _ddg_html_search(query, max_results=max_per_profession)
+        if settings.brave_search_api_key:
+            hits = _search_brave_web(query, max_results=max_per_profession)
+        elif settings.serper_api_key:
+            hits = _search_serper_web(query, max_results=max_per_profession)
+        else:
+            hits = _ddg_html_search(query, max_results=max_per_profession)
         for hit in hits:
             full_text = f"{hit['title']}. {hit['snippet']}".strip()
             if len(full_text) < 20:
@@ -195,7 +471,7 @@ def crawl_gemini_google_search_saopaulo(
             f"public posts (published between {cutoff_str} and {today_str} — NEVER older than {max_age_days} days!) "
             f"from people in São Paulo, Brazil (including Pinheiros, Moema, Vila Mariana, Itaim Bibi, Tatuapé, Santana, Brooklin, Perdizes, Paulista) "
             f"who are LOOKING FOR a {cfg.label_pt} ({slug}). "
-            f"Search across Reddit r/saopaulo, public Facebook pages/groups, local Brazilian forums, OLX Brasil, and X/Twitter using queries like: "
+            f"Search across Reddit (r/saopaulo, r/brasil, r/AskBrazil, r/expats), Threads (threads.com and threads.net), Bluesky, public Facebook pages/groups, local Brazilian forums, OLX Brasil, and X/Twitter using queries like: "
             f"`procuro {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, "
             f"`alguém indica {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, "
             f"`preciso de {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, or ({kw_sample}). "
@@ -446,28 +722,7 @@ def _is_sao_paulo_bsky_post(
     if not is_recent_post_date(created_at[:10], max_age_days=max_age_days):
         return False
 
-    if any(promo in lower_text for promo in _BLUESKY_SELF_PROMO_MARKERS):
-        return False
-
-    all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
-    all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
-    if not any(phrase in lower_text for phrase in all_intent_phrases):
-        return False
-
-    all_service_keywords = [
-        kw.lower() for cfg in PROFESSIONS.values() for kw in cfg.keywords_pt
-    ]
-    all_service_keywords.extend(_BLUESKY_ENGLISH_SERVICE_TERMS)
-    if not any(kw in lower_text for kw in all_service_keywords):
-        return False
-
-    neighborhood_terms = [n.lower() for n in SAO_PAULO_NEIGHBORHOODS.keys()]
-    has_sp_geo = (
-        any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
-        or bool(re.search(r"\bsp\b", lower_text))
-        or any(nb in lower_text for nb in neighborhood_terms)
-    )
-    return has_sp_geo
+    return _matches_sp_service_request(text, require_geo=True)
 
 
 def _build_bsky_post_url(uri: str, handle: str) -> str:
@@ -548,6 +803,163 @@ def crawl_bluesky_saopaulo(
                 inserted_ids.append(res["id"])
 
     return inserted_ids
+
+
+_THREADS_QUERIES = (
+    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (eletricista OR encanador OR chaveiro) ("São Paulo" OR "SP")',
+    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (diarista OR faxineira OR "ar condicionado" OR "marido de aluguel") ("São Paulo" OR "SP")',
+    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (pintor OR pedreiro OR reforma OR frete OR mudança OR mecânico) ("São Paulo" OR "SP")',
+    '(site:threads.com OR site:threads.net) ("looking for" OR "anyone recommend") (electrician OR plumber OR cleaner OR handyman) "Sao Paulo"',
+)
+
+
+def _is_threads_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "threads.com" in u or "threads.net" in u
+
+
+def _extract_threads_author(url: str) -> str:
+    m = re.search(r"threads\.(?:com|net)/(@[A-Za-z0-9._]+)", url or "", re.IGNORECASE)
+    return m.group(1) if m else "Cliente Threads SP"
+
+
+def _run_gemini_search_prompt(prompt: str) -> str:
+    from google import genai
+
+    client = genai.Client(api_key=settings.gemini_api_key)
+    if hasattr(client, "interactions"):
+        interaction = client.interactions.create(
+            model=settings.gemini_model,
+            input=prompt,
+            tools=[{"type": "google_search"}],
+            store=False,
+        )
+        return (interaction.output_text or "").strip()
+
+    from google.genai import types
+
+    resp = client.models.generate_content(
+        model=settings.gemini_model,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            tools=[types.Tool(google_search=types.GoogleSearch())],
+        ),
+    )
+    return (resp.text or "").strip()
+
+
+def crawl_threads_saopaulo(
+    db: Database,
+    max_age_days: int = 14,
+    max_results_per_query: int = 10,
+) -> List[str]:
+    """
+    Crawler dla publicznych postów Threads (`threads.com` / `threads.net`) w São Paulo:
+    1. Brave Search API (`BRAVE_SEARCH_API_KEY`)
+    2. Serper.dev API (`SERPER_API_KEY`)
+    3. Fallback Gemini Google Search (`GEMINI_API_KEY`) dla zapytań Threads SP.
+    """
+    inserted_ids: List[str] = []
+
+    if settings.brave_search_api_key or settings.serper_api_key:
+        backend_label = "Brave" if settings.brave_search_api_key else "Serper"
+        freshness = "pw" if max_age_days <= 7 else "pm"
+        tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
+        for q in _THREADS_QUERIES:
+            hits = (
+                _search_brave_web(q, max_results=max_results_per_query, freshness=freshness)
+                if settings.brave_search_api_key
+                else _search_serper_web(q, max_results=max_results_per_query, tbs=tbs)
+            )
+            for hit in hits:
+                url = hit.get("url") or ""
+                if not _is_threads_url(url):
+                    continue
+                full_text = f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ").strip()
+                if not _matches_sp_service_request(full_text, require_geo=True):
+                    continue
+                is_en = any(t in full_text.lower() for t in ("looking for", "anyone recommend", "electrician", "plumber"))
+                post = RawPostIn(
+                    source=f"Threads SP ({backend_label})",
+                    text=full_text[:1000],
+                    author_name=_extract_threads_author(url)[:80],
+                    author_url=url[:300],
+                    language="en" if is_en else "pt",
+                )
+                res = ingest_raw_post(db, post)
+                if res["inserted"]:
+                    inserted_ids.append(res["id"])
+        return inserted_ids
+
+    if not settings.gemini_api_key:
+        return inserted_ids
+
+    now_utc = datetime.now(timezone.utc)
+    today_str = now_utc.strftime("%Y-%m-%d")
+    cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+
+    prompts = [
+        (
+            "home_services",
+            f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
+            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in São Paulo, Brazil looking for "
+            f"home service professionals (eletricista, encanador, chaveiro, ar condicionado, marido de aluguel, diarista, pintor, pedreiro). "
+            f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
+            f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
+            f"If none found, return []."
+        ),
+        (
+            "moving_auto_expats",
+            f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
+            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in São Paulo, Brazil looking for "
+            f"frete/mudança, mecânico, veterinário, jardineiro, conserto de celular, OR English-speaking expats in São Paulo asking for service recommendations. "
+            f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
+            f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
+            f"If none found, return []."
+        ),
+    ]
+
+    for tag, prompt in prompts:
+        try:
+            raw_text = _run_gemini_search_prompt(prompt)
+        except Exception as exc:
+            print(f"[crawl_threads_saopaulo:{tag}] Gemini error: {type(exc).__name__}: {exc}")
+            continue
+
+        match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+        if not match:
+            continue
+        try:
+            items = json.loads(match.group(0))
+        except Exception:
+            continue
+        if not isinstance(items, list):
+            continue
+
+        for item in items[:max_results_per_query]:
+            if not isinstance(item, dict):
+                continue
+            post_date = item.get("post_date")
+            if not is_recent_post_date(post_date, max_age_days=max_age_days):
+                continue
+            author_url = str(item.get("author_url") or "").strip()
+            text = str(item.get("text") or "").strip()
+            if not _is_threads_url(author_url) or len(text) < 15:
+                continue
+            author_name = str(item.get("author_name") or "").strip() or _extract_threads_author(author_url)
+            post = RawPostIn(
+                source=f"Threads SP (Gemini, {post_date})",
+                text=text[:1000],
+                author_name=author_name[:80],
+                author_url=author_url[:300],
+                language=str(item.get("language") or "pt")[:5].lower(),
+            )
+            res = ingest_raw_post(db, post)
+            if res["inserted"]:
+                inserted_ids.append(res["id"])
+
+    return inserted_ids
+
 
 
 

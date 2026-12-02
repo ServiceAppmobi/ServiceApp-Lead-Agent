@@ -26,6 +26,7 @@ def main() -> None:
     parser.add_argument("--gemini-search", action="store_true", help="Szukaj realnych leadów SP przez Gemini Google Search")
     parser.add_argument("--google-news-rss", action="store_true", help="Darmowy monitor Google News RSS dla São Paulo")
     parser.add_argument("--bluesky", action="store_true", help="Darmowy monitor Bluesky Search API dla São Paulo")
+    parser.add_argument("--threads", action="store_true", help="Przeszukaj publiczne posty Threads (threads.com/threads.net) dla São Paulo")
     parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
     parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
@@ -89,6 +90,7 @@ def main() -> None:
         crawl_gemini_search=args.gemini_search,
         crawl_google_news_rss=args.google_news_rss,
         crawl_bluesky=args.bluesky,
+        crawl_threads=args.threads,
         crawl_reddit=args.reddit,
         crawl_free_web=args.free_web,
     )

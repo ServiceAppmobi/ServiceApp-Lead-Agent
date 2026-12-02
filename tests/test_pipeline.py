@@ -528,6 +528,250 @@ def test_bluesky_crawler_filters_news_and_ingests_sp_lead(monkeypatch) -> None:
     assert row["source"].startswith("Bluesky SP")
 
 
+def test_expanded_reddit_crawler_multi_subreddit_and_pullpush_fallback(monkeypatch) -> None:
+    import time
+    from app.config import settings
+    from app.modules.crawler import crawl_public_reddit_saopaulo
+
+    now_ts = time.time()
+    recent_ts = now_ts - 86400
+    stale_ts = now_ts - (60 * 86400)
+
+    prev_cid = settings.reddit_client_id
+    prev_csec = settings.reddit_client_secret
+    settings.reddit_client_id = ""
+    settings.reddit_client_secret = ""
+
+    try:
+        # Part A: public JSON multi-subreddit (`r/saopaulo`, `r/expats`, `r/brasil`)
+        db_a = _make_temp_db()
+
+        class RespJSON:
+            def __init__(self, status_code: int, payload: dict):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_get_direct(url, **kwargs):
+            if "/r/saopaulo/new" in url:
+                return RespJSON(
+                    200,
+                    {
+                        "data": {
+                            "children": [
+                                {
+                                    "data": {
+                                        "id": "sp_plumber_1",
+                                        "subreddit": "saopaulo",
+                                        "title": "Preciso de encanador urgente",
+                                        "selftext": "Alguém indica encanador em Pinheiros? Cano estourou hoje.",
+                                        "author": "paulistano_1",
+                                        "permalink": "/r/saopaulo/comments/abc1/preciso_encanador/",
+                                        "created_utc": recent_ts,
+                                    }
+                                },
+                                {
+                                    "data": {
+                                        "id": "sp_old_1",
+                                        "subreddit": "saopaulo",
+                                        "title": "Preciso de eletricista urgente",
+                                        "selftext": "Post antigo de 60 dias atrás em Moema",
+                                        "author": "old_user",
+                                        "permalink": "/r/saopaulo/comments/old1/antigo/",
+                                        "created_utc": stale_ts,
+                                    }
+                                },
+                            ]
+                        }
+                    },
+                )
+            if "/r/expats/new" in url:
+                return RespJSON(
+                    200,
+                    {
+                        "data": {
+                            "children": [
+                                {
+                                    "data": {
+                                        "id": "exp_sp_1",
+                                        "subreddit": "expats",
+                                        "title": "Looking for English speaking electrician in São Paulo",
+                                        "selftext": "Anyone recommend an electrician near Jardins?",
+                                        "author": "expat_john",
+                                        "permalink": "/r/expats/comments/exp1/electrician_sp/",
+                                        "created_utc": recent_ts,
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                )
+            if "/r/brasil/new" in url:
+                return RespJSON(
+                    200,
+                    {
+                        "data": {
+                            "children": [
+                                {
+                                    "data": {
+                                        "id": "br_cwb_1",
+                                        "subreddit": "brasil",
+                                        "title": "Alguém indica eletricista em Curitiba?",
+                                        "selftext": "Preciso para apartamento no Centro de Curitiba.",
+                                        "author": "curitibano",
+                                        "permalink": "/r/brasil/comments/br1/cwb/",
+                                        "created_utc": recent_ts,
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                )
+            return RespJSON(200, {"data": {"children": []}})
+
+        monkeypatch.setattr("app.modules.crawler.httpx.get", fake_get_direct)
+        inserted_a = crawl_public_reddit_saopaulo(db_a, max_age_days=14)
+        assert len(inserted_a) == 2
+
+        rows_a = db_a.fetch_all("SELECT source, language, author_name FROM raw_posts ORDER BY source")
+        assert {r["source"] for r in rows_a} == {"Reddit r/expats", "Reddit r/saopaulo"}
+        expat_row = [r for r in rows_a if r["source"] == "Reddit r/expats"][0]
+        assert expat_row["language"] == "en"
+
+        # Part B: PullPush fallback when www.reddit.com returns 403
+        db_b = _make_temp_db()
+
+        def fake_get_fallback(url, **kwargs):
+            if "www.reddit.com" in url:
+                return RespJSON(403, {})
+            if "api.pullpush.io" in url:
+                params = kwargs.get("params") or {}
+                if params.get("subreddit") == "saopaulo" and params.get("q") == "eletricista":
+                    return RespJSON(
+                        200,
+                        {
+                            "data": [
+                                {
+                                    "id": "pp_sp_1",
+                                    "subreddit": "saopaulo",
+                                    "title": "Alguém indica eletricista em Moema SP?",
+                                    "selftext": "Preciso trocar disjuntor hoje",
+                                    "author": "moema_resident",
+                                    "permalink": "/r/saopaulo/comments/pp1/eletricista/",
+                                    "created_utc": recent_ts,
+                                }
+                            ]
+                        },
+                    )
+                return RespJSON(200, {"data": []})
+            return RespJSON(404, {})
+
+        monkeypatch.setattr("app.modules.crawler.httpx.get", fake_get_fallback)
+        inserted_b = crawl_public_reddit_saopaulo(db_b, max_age_days=14)
+        assert len(inserted_b) == 1
+        row_b = db_b.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_b[0],))
+        assert row_b is not None
+        assert row_b["author_url"].startswith("https://reddit.com/")
+        assert row_b["source"] == "Reddit r/saopaulo"
+    finally:
+        settings.reddit_client_id = prev_cid
+        settings.reddit_client_secret = prev_csec
+
+
+def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules.crawler import crawl_threads_saopaulo
+
+    prev_brave = settings.brave_search_api_key
+    prev_serper = settings.serper_api_key
+
+    class RespJSON:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    try:
+        # Part A: Brave Search API
+        db_brave = _make_temp_db()
+        settings.brave_search_api_key = "test_brave_key"
+        settings.serper_api_key = ""
+
+        def fake_brave_get(url, **kwargs):
+            return RespJSON(
+                200,
+                {
+                    "web": {
+                        "results": [
+                            {
+                                "title": "Post de @joao_sp no Threads",
+                                "description": "Alguém indica eletricista urgente em Pinheiros, São Paulo?",
+                                "url": "https://www.threads.com/@joao_sp/post/1",
+                            },
+                            {
+                                "title": "Not threads domain",
+                                "description": "Alguém indica eletricista urgente em Pinheiros, São Paulo?",
+                                "url": "https://example.com/blog/eletricista",
+                            },
+                            {
+                                "title": "Promo @empresa",
+                                "description": "Preciso de cliente em SP, faço orçamento grátis de eletricista",
+                                "url": "https://www.threads.com/@empresa/post/2",
+                            },
+                        ]
+                    }
+                },
+            )
+
+        monkeypatch.setattr("app.modules.crawler.httpx.get", fake_brave_get)
+        inserted_brave = crawl_threads_saopaulo(db_brave, max_age_days=14)
+        assert len(inserted_brave) == 1
+        row_brave = db_brave.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_brave[0],))
+        assert row_brave is not None
+        assert row_brave["source"] == "Threads SP (Brave)"
+        assert row_brave["author_name"] == "@joao_sp"
+
+        # Part B: Serper.dev API
+        db_serper = _make_temp_db()
+        settings.brave_search_api_key = ""
+        settings.serper_api_key = "test_serper_key"
+
+        def fake_serper_post(url, **kwargs):
+            return RespJSON(
+                200,
+                {
+                    "organic": [
+                        {
+                            "title": "Post de @maria_sp no Threads",
+                            "snippet": "Preciso de encanador em Moema, São Paulo hoje urgente!",
+                            "link": "https://www.threads.net/@maria_sp/post/9",
+                        },
+                        {
+                            "title": "Post Rio",
+                            "snippet": "Preciso de encanador no Rio de Janeiro hoje",
+                            "link": "https://www.threads.net/@carioca/post/10",
+                        },
+                    ]
+                },
+            )
+
+        monkeypatch.setattr("app.modules.crawler.httpx.post", fake_serper_post)
+        inserted_serper = crawl_threads_saopaulo(db_serper, max_age_days=14)
+        assert len(inserted_serper) == 1
+        row_serper = db_serper.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_serper[0],))
+        assert row_serper is not None
+        assert row_serper["source"] == "Threads SP (Serper)"
+        assert row_serper["author_name"] == "@maria_sp"
+    finally:
+        settings.brave_search_api_key = prev_brave
+        settings.serper_api_key = prev_serper
+
+
+
 
 
 
