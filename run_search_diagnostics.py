@@ -10,7 +10,12 @@ from typing import Any
 import httpx
 
 from app.config import PROFESSIONS, settings
-from app.modules.crawler import _build_gemini_sp_search_prompts
+from app.modules.crawler import (
+    _build_gemini_sp_search_prompts,
+    _is_sao_paulo_bsky_post,
+    _matches_sp_service_request,
+    is_recent_post_date,
+)
 
 
 def summarize_interaction(interaction: Any) -> dict[str, Any]:
@@ -62,7 +67,9 @@ def probe_http(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]
             url, params=params, timeout=15.0, follow_redirects=True,
             headers={"User-Agent": "ServiceAppLeadAgent/1.0"},
         )
-        result: dict[str, Any] = {"url": url, "status_code": response.status_code}
+        result: dict[str, Any] = {
+            "url": url, "params": params, "status_code": response.status_code,
+        }
         if response.status_code != 200:
             result["error_preview"] = response.text[:200]
             return result
@@ -74,6 +81,42 @@ def probe_http(url: str, params: dict[str, Any] | None = None) -> dict[str, Any]
                     posts = posts.get("children", [])
                 result["returned_items"] = len(posts) if isinstance(posts, list) else None
                 result["api_error"] = data.get("error")
+                if isinstance(posts, list):
+                    dates = []
+                    fresh = service_requests = located_requests = accepted_bsky = 0
+                    for post in posts:
+                        if not isinstance(post, dict):
+                            continue
+                        record = post.get("record") or post.get("data") or post
+                        text = record.get("text") or (
+                            f"{record.get('title') or ''}. {record.get('selftext') or ''}"
+                        )
+                        date = record.get("createdAt")
+                        timestamp = record.get("created_utc")
+                        if timestamp is not None:
+                            date = datetime.fromtimestamp(
+                                float(timestamp), tz=timezone.utc,
+                            ).isoformat()
+                        if date:
+                            dates.append(date)
+                        fresh += bool(is_recent_post_date((date or "")[:10], 14))
+                        service_requests += _matches_sp_service_request(text, require_geo=False)
+                        located_requests += _matches_sp_service_request(text, require_geo=True)
+                        if post.get("record"):
+                            author = post.get("author") or {}
+                            external = (post.get("embed") or {}).get("external") or {}
+                            accepted_bsky += _is_sao_paulo_bsky_post(
+                                str(author.get("handle") or ""), text,
+                                str(external.get("uri") or ""), str(date or ""), 14,
+                            )
+                    result.update({
+                        "newest_post": max(dates) if dates else None,
+                        "oldest_post": min(dates) if dates else None,
+                        "fresh_14d": fresh,
+                        "service_requests_any_location": service_requests,
+                        "service_requests_in_area": located_requests,
+                        "passes_bluesky_filters": accepted_bsky,
+                    })
         else:
             result["rss_items"] = response.text.count("<item>")
         return result
@@ -86,11 +129,14 @@ def main() -> None:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "model": settings.gemini_model,
         "configured": {
-            "gemini": bool(settings.gemini_api_key),
-            "reddit_oauth": bool(settings.reddit_client_id and settings.reddit_client_secret),
-            "brave": bool(settings.brave_search_api_key),
-            "serper": bool(settings.serper_api_key),
-            "aws_providers": bool(settings.aws_providers_api_url),
+            key: "configured" if value else "missing"
+            for key, value in {
+                "gemini": settings.gemini_api_key,
+                "reddit_oauth": settings.reddit_client_id and settings.reddit_client_secret,
+                "brave": settings.brave_search_api_key,
+                "serper": settings.serper_api_key,
+                "aws_providers": settings.aws_providers_api_url,
+            }.items()
         },
         "http": [],
         "gemini": {},
@@ -98,14 +144,20 @@ def main() -> None:
     for host in ("api.bsky.app", "public.api.bsky.app"):
         report["http"].append(probe_http(
             f"https://{host}/xrpc/app.bsky.feed.searchPosts",
-            {"q": "encanador", "limit": 5, "sort": "latest"},
+            {"q": "encanador", "limit": 25, "sort": "latest"},
+        ))
+    since = (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for query in ("encanador São Paulo", "alguém indica Guarulhos"):
+        report["http"].append(probe_http(
+            "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts",
+            {"q": query, "limit": 25, "sort": "latest", "since": since, "lang": "pt"},
         ))
     report["http"].append(probe_http(
         "https://www.reddit.com/r/saopaulo/new.json", {"limit": 5},
     ))
     report["http"].append(probe_http(
         "https://api.pullpush.io/reddit/search/submission/",
-        {"subreddit": "saopaulo", "size": 5},
+        {"subreddit": "saopaulo", "size": 25},
     ))
     report["http"].append(probe_http(
         "https://news.google.com/rss/search",
@@ -123,9 +175,18 @@ def main() -> None:
             "Use Google Search to find the official website of the municipality of "
             "Guarulhos, Brazil. Return its URL and cite the source. You must use search."
         )
-        strict = _build_gemini_sp_search_prompts(
+        strict_prompts = _build_gemini_sp_search_prompts(
             "encanador", PROFESSIONS["encanador"], today, cutoff, 30, 8,
-        )[0]
+        )
+        focused = (
+            f"Today is {today}. Use Google Search to find customer posts published between "
+            f"{cutoff} and {today} seeking encanador or eletricista specifically in "
+            "Guarulhos, Brazil (not São Paulo city). Run queries containing Guarulhos. "
+            "Only real requests, no provider ads. Return a JSON array with up to 5 items "
+            "including original text mentioning Guarulhos, exact post_date YYYY-MM-DD, "
+            "city, source, author_name, author_url, language. Never invent data. "
+            "If none qualify, return []."
+        )
         relaxed = (
             f"Today is {today}. Use Google Search to locate real public posts by customers "
             "asking for an encanador or eletricista in São Paulo or Guarulhos, Brazil. "
@@ -138,7 +199,9 @@ def main() -> None:
         )
         for label, prompt in (
             ("control_interactions", control),
-            ("strict_area", strict),
+            ("strict_area", strict_prompts[0]),
+            ("strict_nearby_variant", strict_prompts[1]),
+            ("focused_guarulhos", focused),
             ("relaxed_discovery", relaxed),
         ):
             try:
@@ -158,7 +221,14 @@ def main() -> None:
                 ),
             )
             grounding = [
-                candidate.grounding_metadata.model_dump(mode="json")
+                {
+                    "search_queries": candidate.grounding_metadata.web_search_queries,
+                    "sources": [
+                        {"title": chunk.web.title, "url": chunk.web.uri}
+                        for chunk in candidate.grounding_metadata.grounding_chunks or []
+                        if chunk.web
+                    ],
+                }
                 for candidate in response.candidates or []
                 if candidate.grounding_metadata
             ]

@@ -501,6 +501,24 @@ def test_search_diagnostics_reports_http_block_instead_of_no_results(monkeypatch
     assert "returned_items" not in blocked
 
 
+def test_search_diagnostics_identifies_stale_reddit_archive(monkeypatch) -> None:
+    import httpx
+    from run_search_diagnostics import probe_http
+
+    monkeypatch.setattr(
+        "run_search_diagnostics.httpx.get",
+        lambda *args, **kwargs: httpx.Response(200, json={"data": [{
+            "title": "Procuro encanador em Guarulhos",
+            "selftext": "Preciso de ajuda urgente para vazamento",
+            "created_utc": 1577836800,
+        }]}),
+    )
+    result = probe_http("https://api.pullpush.io/reddit/search/submission/")
+    assert result["returned_items"] == 1
+    assert result["fresh_14d"] == 0
+    assert result["service_requests_in_area"] == 1
+
+
 def test_whatsapp_twilio_webhook_and_group_export() -> None:
     from fastapi.testclient import TestClient
     import app.main as main_mod
