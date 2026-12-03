@@ -28,6 +28,9 @@ class RawPostIn(BaseModel):
     author_url: str = ""
     author_phone: str = ""
     language: str = "pt"
+    location_city: str = ""
+    location_evidence: str = ""
+    post_date: str = ""
 
 
 class CleanedLeadSchema(BaseModel):

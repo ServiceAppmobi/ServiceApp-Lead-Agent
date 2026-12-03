@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from dataclasses import asdict
 from typing import Any, Dict, List
 
 from app.config import settings
 from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
+    CrawlStats,
     crawl_bluesky_saopaulo,
     crawl_demo_sao_paulo_batch,
     crawl_free_web_saopaulo,
@@ -43,6 +45,8 @@ def run_full_cycle(
         "providers_discovered": 0,
         "crawled_raw_posts": 0,
         "crawl_sources": {},
+        "crawl_diagnostics": {},
+        "leads_by_city": {},
         "cleaned_leads": 0,
         "approved_leads": 0,
         "rejected_leads": [],
@@ -58,34 +62,28 @@ def run_full_cycle(
 
     # 1. CRAWLER
     crawled_ids: List[str] = []
+    source_stats: Dict[str, CrawlStats] = {}
+    raw_sources: Dict[str, str] = {}
     if load_demo:
         found = crawl_demo_sao_paulo_batch(db)
         crawled_ids.extend(found)
         summary["crawl_sources"]["Demo"] = len(found)
-    if crawl_gemini_search:
-        found = crawl_gemini_google_search_saopaulo(db)
+    for enabled, source, crawler in (
+        (crawl_gemini_search, "Gemini Google Search", crawl_gemini_google_search_saopaulo),
+        (crawl_google_news_rss, "Google News RSS", crawl_google_news_rss_saopaulo),
+        (crawl_bluesky, "Bluesky", crawl_bluesky_saopaulo),
+        (crawl_threads, "Threads", crawl_threads_saopaulo),
+        (crawl_reddit, "Reddit", crawl_public_reddit_saopaulo),
+        (crawl_free_web, "Free Web", crawl_free_web_saopaulo),
+    ):
+        if not enabled:
+            continue
+        stats = CrawlStats()
+        source_stats[source] = stats
+        found = crawler(db, stats=stats)
         crawled_ids.extend(found)
-        summary["crawl_sources"]["Gemini Google Search"] = len(found)
-    if crawl_google_news_rss:
-        found = crawl_google_news_rss_saopaulo(db)
-        crawled_ids.extend(found)
-        summary["crawl_sources"]["Google News RSS"] = len(found)
-    if crawl_bluesky:
-        found = crawl_bluesky_saopaulo(db)
-        crawled_ids.extend(found)
-        summary["crawl_sources"]["Bluesky"] = len(found)
-    if crawl_threads:
-        found = crawl_threads_saopaulo(db)
-        crawled_ids.extend(found)
-        summary["crawl_sources"]["Threads"] = len(found)
-    if crawl_reddit:
-        found = crawl_public_reddit_saopaulo(db)
-        crawled_ids.extend(found)
-        summary["crawl_sources"]["Reddit"] = len(found)
-    if crawl_free_web:
-        found = crawl_free_web_saopaulo(db)
-        crawled_ids.extend(found)
-        summary["crawl_sources"]["Free Web"] = len(found)
+        summary["crawl_sources"][source] = len(found)
+        raw_sources.update((raw_id, source) for raw_id in found)
     summary["crawled_raw_posts"] = len(crawled_ids)
 
     # 2. CLEANER / AI
@@ -96,6 +94,10 @@ def run_full_cycle(
     pending_leads = db.fetch_all("SELECT * FROM leads WHERE status = 'new' ORDER BY created_at ASC")
 
     for lead in pending_leads:
+        city_counts = summary["leads_by_city"].setdefault(
+            lead["city"], {"approved": 0, "rejected": 0},
+        )
+        stats = source_stats.get(raw_sources.get(lead["raw_post_id"], ""))
         # 4a. VERIFIER (poziom leada)
         ok_lead, reason = verify_lead(db, lead)
         if not ok_lead:
@@ -107,14 +109,22 @@ def run_full_cycle(
                 {
                     "lead_id": lead["lead_id"],
                     "category": lead["service_category"],
+                    "city": lead["city"],
                     "reason": reason,
                     "detail": lead["service_detail"][:80],
                 }
             )
+            city_counts["rejected"] += 1
+            if stats is not None:
+                reason_key = reason.split(":", 1)[0]
+                stats.lead_rejections[reason_key] = stats.lead_rejections.get(reason_key, 0) + 1
             continue
 
         db.execute("UPDATE leads SET status = 'ready_to_send' WHERE lead_id = ?", (lead["lead_id"],))
         summary["approved_leads"] += 1
+        city_counts["approved"] += 1
+        if stats is not None:
+            stats.approved_leads += 1
 
         # 3. MATCHER (max 3 najbliższych usługodawców)
         matched = match_providers_for_lead(db, lead)
@@ -160,6 +170,9 @@ def run_full_cycle(
         if sent_for_lead > 0:
             db.execute("UPDATE leads SET status = 'sent' WHERE lead_id = ?", (lead["lead_id"],))
 
+    summary["crawl_diagnostics"] = {
+        source: asdict(stats) for source, stats in source_stats.items()
+    }
     return summary
 
 

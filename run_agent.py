@@ -11,6 +11,7 @@ from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
 from app.modules.reporting import (
     render_markdown_report,
+    render_cycle_diagnostics,
     send_daily_email_report,
     write_github_step_summary,
 )
@@ -126,6 +127,7 @@ def main() -> None:
         md_report += "\n### New raw posts by source\n\n| Source | New posts |\n|---|---:|\n"
         for source, count in crawl_sources.items():
             md_report += f"| {source} | {count} |\n"
+    md_report += "\n" + render_cycle_diagnostics(report["cycle"])
     write_github_step_summary(md_report)
 
     if args.report_email.strip():
@@ -135,6 +137,7 @@ def main() -> None:
                 db,
                 m_email.group(0).lower(),
                 crawl_sources=report.get("cycle", {}).get("crawl_sources", {}),
+                cycle=report["cycle"],
             )
 
     print(json.dumps(report, ensure_ascii=False, indent=2))

@@ -408,6 +408,7 @@ def test_gemini_search_expands_queries_and_keeps_only_verified_requests(monkeypa
         today,
         30,
         8,
+        city_groups=[["São Paulo"], ["Guarulhos", "Osasco"]],
     )
     assert len(prompts) == 2
     assert prompts[0] != prompts[1]
@@ -485,6 +486,169 @@ def test_search_diagnostics_distinguishes_empty_output_from_empty_results() -> N
     assert empty_results["json_items"] == 0
     assert empty_results["step_types"] == {"google_search_call": 1}
     assert empty_results["search_queries"] == ["encanador Guarulhos"]
+
+
+def test_city_rotation_covers_each_category_in_six_scheduled_runs() -> None:
+    from datetime import datetime, timezone
+    from app.config import PROFESSIONS, SAO_PAULO_AREA_CITIES
+    from app.modules.crawler import _rotating_city_groups
+
+    runs = [
+        datetime(2026, 12, day, hour, tzinfo=timezone.utc)
+        for day, hour in ((3, 12), (3, 15), (3, 18), (3, 21), (4, 12), (4, 15))
+    ]
+    for index, _ in enumerate(PROFESSIONS):
+        groups = [
+            group for run in runs
+            for group in _rotating_city_groups(index * 2, run)
+        ]
+        assert all(1 <= len(group) <= 4 for group in groups)
+        assert {city for group in groups for city in group} == set(SAO_PAULO_AREA_CITIES)
+
+
+def test_contextual_location_requires_evidence_and_survives_cleaning(monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from app.config import settings
+    from app.modules.cleaner import clean_unprocessed_posts
+    from app.modules.crawler import CrawlStats, _ingest_search_items
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    db = _make_temp_db()
+    stats = CrawlStats()
+    original = "Quem indica um encanador para consertar o vazamento na pia?"
+    base = {
+        "text": original, "city": "São Paulo",
+        "post_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+    }
+    items = [
+        {**base, "author_url": "https://www.reddit.com/r/saopaulo/comments/abc/pedido"},
+        {**base, "author_url": "https://example.com/pedido"},
+        {**base, "author_url": "https://example.com/outro", "post_date": None},
+    ]
+    inserted = _ingest_search_items(db, items, "Gemini GoogleSearch", stats, 8, 30)
+    assert len(inserted) == 1
+    assert stats.rejections == {"unverified_location": 1, "stale_or_undated": 1}
+    raw = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
+    assert raw["text"] == original
+    assert raw["location_evidence"] == "Reddit r/saopaulo community"
+    lead = clean_unprocessed_posts(db)[0]
+    assert lead["city"] == "São Paulo"
+    assert lead["has_location"] == 1
+    assert lead["confidence"] >= 0.75
+
+
+def test_page_context_must_match_original_post_and_location(monkeypatch) -> None:
+    import httpx
+    from datetime import datetime, timezone
+    from app.modules.crawler import CrawlStats, _ingest_search_items
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    text = "Me indiquem um eletricista para trocar o disjuntor hoje"
+    evidence = "Comunidade de moradores de Guarulhos"
+    url = "https://www.threads.com/@cliente/post/abc"
+    item = {
+        "text": text, "city": "Guarulhos", "post_date": today,
+        "author_url": url, "location_evidence_url": url, "location_evidence": evidence,
+    }
+    monkeypatch.setattr(
+        "app.modules.crawler.httpx.get",
+        lambda *args, **kwargs: httpx.Response(200, text=f"<p>{evidence}</p><p>{text}</p>{today}"),
+    )
+    db = _make_temp_db()
+    stats = CrawlStats()
+    assert len(_ingest_search_items(db, [item], "Threads", stats, 8, 30)) == 1
+    assert stats.by_city["Guarulhos"]["inserted"] == 1
+    monkeypatch.setattr(
+        "app.modules.crawler.httpx.get",
+        lambda *args, **kwargs: httpx.Response(200, text=f"<p>{text}</p>{today}"),
+    )
+    assert _ingest_search_items(db, [item], "Threads", stats, 8, 30) == []
+    assert stats.rejections["unverified_location"] == 1
+
+
+def test_broader_intent_keeps_ads_and_chatter_out() -> None:
+    from app.modules.crawler import _matches_sp_service_request, _expanded_bluesky_queries
+
+    assert _matches_sp_service_request("Socorro, preciso resolver um vazamento na pia em Osasco")
+    assert _matches_sp_service_request("Me indiquem alguém para trocar disjuntor em Guarulhos")
+    assert not _matches_sp_service_request("Eletricista em Osasco, solicite orçamento para sua casa")
+    assert not _matches_sp_service_request("Meu vizinho é encanador em São Paulo")
+    assert not _matches_sp_service_request("Me indiquem um restaurante americano em São Paulo")
+    assert _matches_sp_service_request("Preciso consertar os canos em Guarulhos")
+    queries = {query for query, _ in _expanded_bluesky_queries()}
+    assert "vazamento na pia" in queries
+    assert "encanador" in queries
+
+
+def test_source_duplicates_and_http_errors_are_reported(monkeypatch) -> None:
+    import httpx
+    from app.models import RawPostIn
+    from app.modules.crawler import CrawlStats, _ingest_candidate, crawl_bluesky_saopaulo
+
+    db = _make_temp_db()
+    stats = CrawlStats()
+    post = RawPostIn(
+        source="Gemini", text="Preciso de encanador em Osasco urgente",
+        author_url="https://www.reddit.com/r/saopaulo/comments/test/pedido",
+    )
+    assert _ingest_candidate(db, post, stats)
+    post.source = "Reddit"
+    assert _ingest_candidate(db, post, stats) is None
+    assert stats.inserted == 1
+    assert stats.duplicates == 1
+    monkeypatch.setattr(
+        "app.modules.crawler.httpx.get", lambda *args, **kwargs: httpx.Response(403),
+    )
+    blocked = CrawlStats()
+    assert crawl_bluesky_saopaulo(db, stats=blocked) == []
+    assert blocked.http_statuses["403"] == blocked.requests
+    assert blocked.errors == ["Bluesky: HTTP 403"]
+
+
+def test_gemini_reports_missing_grounding_instead_of_empty_search_results() -> None:
+    from types import SimpleNamespace
+    import pytest
+    from app.modules.crawler import CrawlStats, _run_gemini_search_prompt
+
+    interaction = SimpleNamespace(
+        output_text="[]",
+        model_dump=lambda **kwargs: {
+            "status": "completed", "steps": [{"type": "model_output"}],
+        },
+    )
+    client = SimpleNamespace(
+        interactions=SimpleNamespace(create=lambda **kwargs: interaction),
+    )
+    with pytest.raises(RuntimeError, match="no Google Search query metadata"):
+        _run_gemini_search_prompt("Search Guarulhos", CrawlStats(), client)
+
+
+def test_cycle_report_separates_new_outcomes_from_historical_totals(monkeypatch) -> None:
+    from dataclasses import asdict
+    from app.modules.crawler import CrawlStats
+    from app.modules.reporting import render_cycle_diagnostics, send_daily_email_report
+
+    cycle = {
+        "approved_leads": 0, "rejected_leads": [],
+        "crawl_diagnostics": {"Reddit": asdict(CrawlStats(
+            http_statuses={"403": 4}, errors=["Reddit: HTTP 403"],
+            rejections={"stale_or_undated": 2},
+        ))},
+    }
+    markdown = render_cycle_diagnostics(cycle)
+    assert "New approved leads: **0**" in markdown
+    assert "Reddit: HTTP 403" in markdown
+    assert "stale_or_undated" in markdown
+    delivered = {}
+
+    def dispatch(to_email, subject, html):
+        delivered["html"] = html
+        return "dry_run"
+
+    monkeypatch.setattr("app.modules.reporting._dispatch_email", dispatch)
+    send_daily_email_report(_make_temp_db(), "reports@example.com", cycle=cycle)
+    assert "Results from this run (not historical totals)" in delivered["html"]
+    assert "Reddit: HTTP 403" in delivered["html"]
 
 
 def test_search_diagnostics_reports_http_block_instead_of_no_results(monkeypatch) -> None:
@@ -930,11 +1094,13 @@ def test_expanded_reddit_crawler_multi_subreddit_and_pullpush_fallback(monkeypat
 
 
 def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
+    from datetime import datetime, timezone
     from app.config import settings
     from app.modules.crawler import crawl_threads_saopaulo
 
     prev_brave = settings.brave_search_api_key
     prev_serper = settings.serper_api_key
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     class RespJSON:
         def __init__(self, status_code: int, payload: dict):
@@ -960,6 +1126,7 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
                                 "title": "Post de @joao_sp no Threads",
                                 "description": "Alguém indica eletricista urgente em Pinheiros, São Paulo?",
                                 "url": "https://www.threads.com/@joao_sp/post/1",
+                                "age": today,
                             },
                             {
                                 "title": "Not threads domain",
@@ -981,7 +1148,7 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
         assert len(inserted_brave) == 1
         row_brave = db_brave.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_brave[0],))
         assert row_brave is not None
-        assert row_brave["source"] == "Threads SP (Brave)"
+        assert row_brave["source"].startswith("Threads SP (Brave)")
         assert row_brave["author_name"] == "@joao_sp"
 
         # Part B: Serper.dev API
@@ -998,6 +1165,7 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
                             "title": "Post de @maria_sp no Threads",
                             "snippet": "Preciso de encanador em Moema, São Paulo hoje urgente!",
                             "link": "https://www.threads.net/@maria_sp/post/9",
+                            "date": today,
                         },
                         {
                             "title": "Post Rio",
@@ -1013,7 +1181,7 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
         assert len(inserted_serper) == 1
         row_serper = db_serper.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_serper[0],))
         assert row_serper is not None
-        assert row_serper["source"] == "Threads SP (Serper)"
+        assert row_serper["source"].startswith("Threads SP (Serper)")
         assert row_serper["author_name"] == "@maria_sp"
     finally:
         settings.brave_search_api_key = prev_brave

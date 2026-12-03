@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import html as html_lib
+import json
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -211,6 +213,7 @@ def send_daily_email_report(
     db: Database,
     to_email: str,
     crawl_sources: Optional[Dict[str, int]] = None,
+    cycle: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     m = collect_report_metrics(db)
     e = m["emails"]
@@ -277,6 +280,27 @@ def send_daily_email_report(
           {city_rows}
         </table>"""
 
+    diagnostics_html = ""
+    if cycle:
+        diagnostics_html = (
+            '<h3>Results from this run (not historical totals)</h3>'
+            f"<p>New approved leads: <strong>{cycle['approved_leads']}</strong>; "
+            f"rejected leads: {len(cycle['rejected_leads'])}</p>"
+        )
+        for source, stats in cycle.get("crawl_diagnostics", {}).items():
+            details = {
+                key: stats[key] for key in (
+                    "requests", "fetched", "not_evaluated", "candidates", "inserted", "duplicates",
+                    "approved_leads", "http_statuses", "rejections", "lead_rejections",
+                    "errors", "planned_cities", "searched_cities", "coverage_by_category", "by_city",
+                )
+            }
+            diagnostics_html += (
+                f"<h4>{html_lib.escape(source)}</h4>"
+                '<pre style="white-space:pre-wrap;font-size:12px;">'
+                f"{html_lib.escape(json.dumps(details, ensure_ascii=False, indent=2))}</pre>"
+            )
+
     subject = (
         f"[SP Daily Report] Leads: {l['approved']} | Offers Sent: {e['total_sent']} | "
         f"Paid: {l['sold']}"
@@ -301,9 +325,47 @@ def send_daily_email_report(
     {leads_list_html}
     {leads_by_city_html}
     {crawl_sources_html}
+    {diagnostics_html}
     <p style="margin:18px 0 0;font-size:12px;color:#6B7A90;">Full breakdown by service category &amp; A/B subject test is available in the <strong>Actions</strong> tab on GitHub.</p>
   </div>
 </body>
 </html>"""
     mode = _dispatch_email(to_email, subject, html)
     return {"to": to_email, "subject": subject, "delivery_mode": mode}
+
+
+def render_cycle_diagnostics(cycle: Dict[str, Any]) -> str:
+    lines = [
+        "### Search funnel (this run)",
+        f"New approved leads: **{cycle['approved_leads']}**; "
+        f"rejected leads: **{len(cycle['rejected_leads'])}**.",
+        "",
+        "| Source | Fetched | Candidates | New posts | Duplicates | Approved | Errors |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for source, stats in cycle.get("crawl_diagnostics", {}).items():
+        lines.append(
+            f"| {source} | {stats['fetched']} | {stats['candidates']} | {stats['inserted']} "
+            f"| {stats['duplicates']} | {stats['approved_leads']} | {len(stats['errors'])} |"
+        )
+    for source, stats in cycle.get("crawl_diagnostics", {}).items():
+        details = {
+            key: stats[key] for key in (
+                "not_evaluated", "http_statuses", "rejections", "lead_rejections", "errors",
+                "planned_cities", "searched_cities", "coverage_by_category", "by_city",
+            )
+        }
+        lines.extend([
+            "", f"#### {source}: reasons and coverage",
+            "```json", json.dumps(details, ensure_ascii=False, indent=2), "```", "",
+        ])
+    if cycle.get("leads_by_city"):
+        lines.extend([
+            "### Lead outcomes by city (this run)",
+            "```json", json.dumps(cycle["leads_by_city"], ensure_ascii=False, indent=2), "```",
+        ])
+    lines.append(
+        "\nSearched cities are city names present in executed queries, not a guarantee "
+        "that every public post in the city was retrieved."
+    )
+    return "\n".join(lines)

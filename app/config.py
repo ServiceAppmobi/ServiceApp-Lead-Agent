@@ -361,6 +361,12 @@ def find_service_area_city(text: str) -> str:
     return ""
 
 
+def matches_service_keyword(text: str, keyword: str) -> bool:
+    return bool(re.search(
+        rf"(?<!\w){re.escape(keyword.casefold())}s?(?!\w)", text.casefold(),
+    ))
+
+
 INTENT_KEYWORDS: Dict[str, List[str]] = {
     "pt": [
         "procuro",

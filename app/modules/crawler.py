@@ -5,6 +5,7 @@ import hashlib
 import html as html_lib
 import json
 import re
+from dataclasses import dataclass, field
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -18,12 +19,61 @@ from app.config import (
     SAO_PAULO_AREA_CITIES,
     SAO_PAULO_NEIGHBORHOODS,
     find_service_area_city,
+    matches_service_keyword,
+    _normalize_place_name,
     settings,
 )
 from app.database import Database, utc_now_iso
 from app.models import RawPostIn
 from app.modules.provider_discovery import _ddg_html_search
 from data.sp_seed_data import SAO_PAULO_DEMO_POSTS, SAO_PAULO_SEED_PROVIDERS
+
+
+@dataclass
+class CrawlStats:
+    requests: int = 0
+    fetched: int = 0
+    not_evaluated: int = 0
+    candidates: int = 0
+    inserted: int = 0
+    duplicates: int = 0
+    approved_leads: int = 0
+    lead_rejections: Dict[str, int] = field(default_factory=dict)
+    http_statuses: Dict[str, int] = field(default_factory=dict)
+    rejections: Dict[str, int] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+    planned_cities: List[str] = field(default_factory=list)
+    searched_cities: List[str] = field(default_factory=list)
+    queries: List[str] = field(default_factory=list)
+    by_city: Dict[str, Dict[str, int]] = field(default_factory=dict)
+    coverage_by_category: Dict[str, Dict[str, List[str]]] = field(default_factory=dict)
+
+    def reject(self, reason: str) -> None:
+        self.rejections[reason] = self.rejections.get(reason, 0) + 1
+
+    def error(self, message: str) -> None:
+        if message not in self.errors:
+            self.errors.append(message)
+        print(f"[crawler] {message}")
+
+    def http(self, response: httpx.Response, label: str) -> bool:
+        status = str(response.status_code)
+        self.http_statuses[status] = self.http_statuses.get(status, 0) + 1
+        if response.status_code != 200:
+            self.error(f"{label}: HTTP {status}")
+            return False
+        return True
+
+
+def _rotating_city_groups(
+    offset: int = 0, now_utc: Optional[datetime] = None,
+) -> List[List[str]]:
+    now = now_utc or datetime.now(timezone.utc)
+    cities = list(SAO_PAULO_AREA_CITIES)
+    groups = [cities[start:start + 4] for start in range(0, len(cities), 4)]
+    daily_slot = min(3, max(0, (now.hour - 12) // 3))
+    slot = now.toordinal() * 4 + daily_slot
+    return [groups[(slot * 2 + offset + variant) % len(groups)] for variant in range(2)]
 
 
 def _make_raw_id(source: str, text: str, author_url: str) -> str:
@@ -41,14 +91,19 @@ def seed_sao_paulo_providers(db: Database) -> int:
 
 def ingest_raw_post(db: Database, post: RawPostIn) -> Dict[str, Any]:
     raw_id = _make_raw_id(post.source, post.text, post.author_url)
-    existing = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (raw_id,))
+    existing = db.fetch_one(
+        """SELECT id FROM raw_posts WHERE id = ?
+        OR (author_url != '' AND author_url = ? AND lower(trim(text)) = ?) LIMIT 1""",
+        (raw_id, post.author_url.strip(), post.text.strip().lower()),
+    )
     if existing:
-        return {"id": raw_id, "inserted": False}
+        return {"id": existing["id"], "inserted": False}
 
     db.execute(
         """
-        INSERT INTO raw_posts (id, source, text, author_name, author_url, author_phone, found_at, language, processed)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
+        INSERT INTO raw_posts (id, source, text, author_name, author_url, author_phone,
+            found_at, language, location_city, location_evidence, post_date, processed)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
         """,
         (
             raw_id,
@@ -59,9 +114,28 @@ def ingest_raw_post(db: Database, post: RawPostIn) -> Dict[str, Any]:
             post.author_phone.strip(),
             utc_now_iso(),
             post.language.strip().lower() or "pt",
+            post.location_city,
+            post.location_evidence,
+            post.post_date,
         ),
     )
     return {"id": raw_id, "inserted": True}
+
+
+def _ingest_candidate(
+    db: Database, post: RawPostIn, stats: CrawlStats, city: str = "",
+) -> Optional[str]:
+    stats.candidates += 1
+    city = city or find_service_area_city(post.text) or post.location_city
+    city_counts = stats.by_city.setdefault(city or "unresolved", {"candidates": 0, "inserted": 0})
+    city_counts["candidates"] += 1
+    result = ingest_raw_post(db, post)
+    if result["inserted"]:
+        stats.inserted += 1
+        city_counts["inserted"] += 1
+        return result["id"]
+    stats.duplicates += 1
+    return None
 
 
 def crawl_demo_sao_paulo_batch(db: Database) -> List[str]:
@@ -96,14 +170,14 @@ _REDDIT_PULLPUSH_QUERIES = (
 )
 
 
-def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
+def _service_request_rejection(text: str, require_geo: bool = True) -> str:
     """Sprawdza, czy tekst zawiera intencję zakupową, słowo kluczowe usługi oraz (opcjonalnie) lokalizację SP."""
     if len((text or "").strip()) < 15:
-        return False
+        return "short_text"
 
     lower_text = text.lower()
     if any(promo in lower_text for promo in _BLUESKY_SELF_PROMO_MARKERS):
-        return False
+        return "provider_ad_or_chatter"
 
     all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
     all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
@@ -125,36 +199,62 @@ def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
             "indicam",
             "preciso contratar",
             "precisa contratar",
+            "quem indica",
+            "quem conhece",
+            "tem indicação",
+            "tem indicacao",
+            "me indiquem",
+            "me indica",
+            "indicações de",
+            "indicacoes de",
+            "recomendam",
+            "socorro",
+            "preciso resolver",
+            "preciso consertar",
+            "preciso arrumar",
+            "orçamento para",
+            "orcamento para",
         )
     )
     if not any(phrase in lower_text for phrase in all_intent_phrases):
-        return False
+        return "no_request_intent"
 
     all_service_keywords = [
         kw.lower() for cfg in PROFESSIONS.values() for kw in cfg.keywords_pt
     ]
     all_service_keywords.extend(_BLUESKY_ENGLISH_SERVICE_TERMS)
-    if not any(kw in lower_text for kw in all_service_keywords):
-        return False
+    if not any(matches_service_keyword(lower_text, kw) for kw in all_service_keywords):
+        return "no_service_term"
 
     if not require_geo:
-        return True
+        return ""
 
     neighborhood_terms = [
         n.lower() for n in SAO_PAULO_NEIGHBORHOODS.keys() if n.lower() != "centro"
     ]
     neighborhood_terms.extend(("centro de são paulo", "centro de sao paulo", "centro sp"))
-    return (
+    has_location = (
         any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
         or bool(re.search(r"\bsp\b", lower_text))
         or any(nb in lower_text for nb in neighborhood_terms)
         or bool(find_service_area_city(text))
     )
+    return "" if has_location else "missing_location"
 
 
-def _search_brave_web(query: str, max_results: int = 10, freshness: str = "pm") -> List[Dict[str, str]]:
+def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
+    return not _service_request_rejection(text, require_geo)
+
+
+def _search_brave_web(
+    query: str, max_results: int = 10, freshness: str = "pm",
+    stats: Optional[CrawlStats] = None,
+) -> List[Dict[str, str]]:
+    stats = stats or CrawlStats()
     if not settings.brave_search_api_key:
+        stats.error("Brave: missing API key")
         return []
+    stats.requests += 1
     try:
         resp = httpx.get(
             "https://api.search.brave.com/res/v1/web/search",
@@ -170,7 +270,7 @@ def _search_brave_web(query: str, max_results: int = 10, freshness: str = "pm") 
             },
             timeout=10.0,
         )
-        if resp.status_code != 200:
+        if not stats.http(resp, "Brave"):
             return []
         results = resp.json().get("web", {}).get("results", [])
         hits: List[Dict[str, str]] = []
@@ -182,16 +282,24 @@ def _search_brave_web(query: str, max_results: int = 10, freshness: str = "pm") 
                     "title": str(item.get("title") or "").strip(),
                     "snippet": str(item.get("description") or "").strip(),
                     "url": str(item.get("url") or "").strip(),
+                    "post_date": str(item.get("age") or "").strip(),
                 }
             )
         return hits
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        stats.error(f"Brave: {type(exc).__name__}: {exc}")
         return []
 
 
-def _search_serper_web(query: str, max_results: int = 10, tbs: str = "qdr:m") -> List[Dict[str, str]]:
+def _search_serper_web(
+    query: str, max_results: int = 10, tbs: str = "qdr:m",
+    stats: Optional[CrawlStats] = None,
+) -> List[Dict[str, str]]:
+    stats = stats or CrawlStats()
     if not settings.serper_api_key:
+        stats.error("Serper: missing API key")
         return []
+    stats.requests += 1
     try:
         resp = httpx.post(
             "https://google.serper.dev/search",
@@ -208,7 +316,7 @@ def _search_serper_web(query: str, max_results: int = 10, tbs: str = "qdr:m") ->
             },
             timeout=10.0,
         )
-        if resp.status_code != 200:
+        if not stats.http(resp, "Serper"):
             return []
         results = resp.json().get("organic", [])
         hits: List[Dict[str, str]] = []
@@ -220,16 +328,21 @@ def _search_serper_web(query: str, max_results: int = 10, tbs: str = "qdr:m") ->
                     "title": str(item.get("title") or "").strip(),
                     "snippet": str(item.get("snippet") or "").strip(),
                     "url": str(item.get("link") or "").strip(),
+                    "post_date": str(item.get("date") or "").strip(),
                 }
             )
         return hits
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        stats.error(f"Serper: {type(exc).__name__}: {exc}")
         return []
 
 
-def _get_reddit_oauth_token() -> str:
+def _get_reddit_oauth_token(stats: Optional[CrawlStats] = None) -> str:
+    stats = stats or CrawlStats()
     if not (settings.reddit_client_id and settings.reddit_client_secret):
+        stats.error("Reddit: OAuth not configured; trying public access")
         return ""
+    stats.requests += 1
     try:
         resp = httpx.post(
             "https://www.reddit.com/api/v1/access_token",
@@ -238,10 +351,11 @@ def _get_reddit_oauth_token() -> str:
             headers={"User-Agent": "python:serviceapp-lead-agent:v1.0 (by /u/serviceapp_sp)"},
             timeout=8.0,
         )
-        if resp.status_code != 200:
+        if not stats.http(resp, "Reddit OAuth"):
             return ""
         return str(resp.json().get("access_token") or "").strip()
-    except Exception:
+    except (httpx.HTTPError, ValueError) as exc:
+        stats.error(f"Reddit OAuth: {type(exc).__name__}: {exc}")
         return ""
 
 
@@ -251,26 +365,34 @@ def _ingest_reddit_items(
     seen_keys: set[str],
     cutoff_ts: float,
     default_sub: str = "",
+    stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
+    stats.fetched += len(items)
     for d in items:
         if not isinstance(d, dict):
+            stats.reject("invalid_item")
             continue
         permalink = str(d.get("permalink") or "").strip()
         post_id = str(d.get("id") or "").strip()
         dedup_key = permalink or post_id
         if dedup_key and dedup_key in seen_keys:
+            stats.duplicates += 1
             continue
         if dedup_key:
             seen_keys.add(dedup_key)
 
         created_utc = d.get("created_utc")
-        if created_utc is not None:
-            try:
-                if float(created_utc) < cutoff_ts:
-                    continue
-            except (TypeError, ValueError):
-                pass
+        try:
+            timestamp = float(created_utc)
+            post_date = datetime.fromtimestamp(timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, OverflowError, OSError):
+            stats.reject("stale_or_undated")
+            continue
+        if timestamp < cutoff_ts or timestamp > datetime.now(timezone.utc).timestamp():
+            stats.reject("stale_or_undated")
+            continue
 
         title = str(d.get("title") or "").strip()
         body = str(d.get("selftext") or "").strip()
@@ -280,7 +402,9 @@ def _ingest_reddit_items(
 
         sub = str(d.get("subreddit") or default_sub or "").strip()
         require_geo = sub.lower() != "saopaulo"
-        if not _matches_sp_service_request(full_text, require_geo=require_geo):
+        reason = _service_request_rejection(full_text, require_geo=require_geo)
+        if reason:
+            stats.reject(reason)
             continue
 
         lower_text = full_text.lower()
@@ -303,10 +427,13 @@ def _ingest_reddit_items(
             author_name=author[:80],
             author_url=author_url[:300],
             language=lang,
+            location_city="São Paulo" if sub.lower() == "saopaulo" else "",
+            location_evidence="Reddit r/saopaulo community" if sub.lower() == "saopaulo" else "",
+            post_date=post_date,
         )
-        res = ingest_raw_post(db, post)
-        if res["inserted"]:
-            inserted_ids.append(res["id"])
+        raw_id = _ingest_candidate(db, post, stats)
+        if raw_id:
+            inserted_ids.append(raw_id)
     return inserted_ids
 
 
@@ -314,6 +441,7 @@ def crawl_public_reddit_saopaulo(
     db: Database,
     limit: int = 25,
     max_age_days: int = 14,
+    stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
     Rozszerzony crawler Reddit:
@@ -323,10 +451,11 @@ def crawl_public_reddit_saopaulo(
       lub publiczny JSON z automatycznym fallbackiem na PullPush API przy blokadzie 403/429.
     """
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
     seen_keys: set[str] = set()
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
 
-    token = _get_reddit_oauth_token()
+    token = _get_reddit_oauth_token(stats)
     ua = "python:serviceapp-lead-agent:v1.0 (by /u/serviceapp_sp)"
     headers = {"User-Agent": ua}
     if token:
@@ -341,6 +470,7 @@ def crawl_public_reddit_saopaulo(
     blocked_count = 0
 
     for sub in _REDDIT_SUBREDDITS:
+        stats.requests += 1
         try:
             resp = httpx.get(
                 f"{base_url}/r/{sub}/new{suffix}",
@@ -350,17 +480,30 @@ def crawl_public_reddit_saopaulo(
             )
             if resp.status_code in (403, 429):
                 blocked_count += 1
-                continue
-            if resp.status_code != 200:
+            if not stats.http(resp, "Reddit"):
                 continue
             children = resp.json().get("data", {}).get("children", [])
             direct_fetched += len(children)
             items = [c.get("data", {}) for c in children if isinstance(c, dict)]
-            inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts, default_sub=sub))
-        except Exception:
+            inserted_ids.extend(_ingest_reddit_items(
+                db, items, seen_keys, cutoff_ts, default_sub=sub, stats=stats,
+            ))
+        except (httpx.HTTPError, ValueError) as exc:
+            stats.error(f"Reddit: {type(exc).__name__}: {exc}")
             continue
 
-    for query_str, _lang in _REDDIT_GLOBAL_QUERIES:
+    city_groups = _rotating_city_groups()
+    area_queries = [
+        (f"{service} {city}", "pt")
+        for city in [city for group in city_groups for city in group]
+        for service in ("indica", "preciso")
+    ]
+    search_queries = (*_REDDIT_GLOBAL_QUERIES, *area_queries)
+    if not token and not direct_fetched and blocked_count == len(_REDDIT_SUBREDDITS):
+        search_queries = ()
+    for query_str, _lang in search_queries:
+        stats.requests += 1
+        _record_search_queries([query_str], stats)
         try:
             resp = httpx.get(
                 f"{base_url}/search{suffix}",
@@ -370,18 +513,19 @@ def crawl_public_reddit_saopaulo(
             )
             if resp.status_code in (403, 429):
                 blocked_count += 1
-                continue
-            if resp.status_code != 200:
+            if not stats.http(resp, "Reddit"):
                 continue
             children = resp.json().get("data", {}).get("children", [])
             direct_fetched += len(children)
             items = [c.get("data", {}) for c in children if isinstance(c, dict)]
-            inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts))
-        except Exception:
+            inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts, stats=stats))
+        except (httpx.HTTPError, ValueError) as exc:
+            stats.error(f"Reddit: {type(exc).__name__}: {exc}")
             continue
 
     if not token and blocked_count > 0 and direct_fetched == 0:
         for sub, term in _REDDIT_PULLPUSH_QUERIES:
+            stats.requests += 1
             try:
                 resp = httpx.get(
                     "https://api.pullpush.io/reddit/search/submission/",
@@ -396,31 +540,38 @@ def crawl_public_reddit_saopaulo(
                     headers={"User-Agent": ua},
                     timeout=8.0,
                 )
-                if resp.status_code != 200:
+                if not stats.http(resp, "Reddit PullPush"):
                     continue
                 items = resp.json().get("data", [])
                 if isinstance(items, list):
-                    inserted_ids.extend(_ingest_reddit_items(db, items, seen_keys, cutoff_ts, default_sub=sub))
-            except Exception:
+                    inserted_ids.extend(_ingest_reddit_items(
+                        db, items, seen_keys, cutoff_ts, default_sub=sub, stats=stats,
+                    ))
+            except (httpx.HTTPError, ValueError) as exc:
+                stats.error(f"Reddit PullPush: {type(exc).__name__}: {exc}")
                 continue
 
     return inserted_ids
 
 
-def crawl_free_web_saopaulo(db: Database, max_per_profession: int = 5) -> List[str]:
+def crawl_free_web_saopaulo(
+    db: Database, max_per_profession: int = 5, stats: Optional[CrawlStats] = None,
+) -> List[str]:
     """
     Crawler webowy dla zawodów w São Paulo: korzysta z Brave Search API lub Serper.dev,
     jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML.
     """
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
     for slug, cfg in PROFESSIONS.items():
         query = f'("procuro" OR "preciso" OR "alguém indica") "{cfg.label_pt.lower()}" "São Paulo"'
         if settings.brave_search_api_key:
-            hits = _search_brave_web(query, max_results=max_per_profession)
+            hits = _search_brave_web(query, max_results=max_per_profession, stats=stats)
         elif settings.serper_api_key:
-            hits = _search_serper_web(query, max_results=max_per_profession)
+            hits = _search_serper_web(query, max_results=max_per_profession, stats=stats)
         else:
             hits = _ddg_html_search(query, max_results=max_per_profession)
+        stats.fetched += len(hits)
         for hit in hits:
             full_text = f"{hit['title']}. {hit['snippet']}".strip()
             if len(full_text) < 20:
@@ -432,9 +583,9 @@ def crawl_free_web_saopaulo(db: Database, max_per_profession: int = 5) -> List[s
                 author_url=hit["url"],
                 language="pt",
             )
-            res = ingest_raw_post(db, post)
-            if res["inserted"]:
-                inserted_ids.append(res["id"])
+            raw_id = _ingest_candidate(db, post, stats)
+            if raw_id:
+                inserted_ids.append(raw_id)
     return inserted_ids
 
 
@@ -466,8 +617,112 @@ def is_recent_post_date(post_date_str: Optional[str], max_age_days: int = 30) ->
 
 
 def _is_valid_http_url(url: str) -> bool:
-    parsed = urlparse((url or "").strip())
-    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+    try:
+        parsed = urlparse((url or "").strip())
+        return (
+            parsed.scheme in ("http", "https") and bool(parsed.hostname)
+            and parsed.port in (None, 80, 443)
+            and not parsed.username and not parsed.password
+        )
+    except ValueError:
+        return False
+
+
+def _candidate_location(
+    item: Dict[str, Any], text: str, url: str, stats: CrawlStats,
+) -> tuple[str, str]:
+    text_city = find_service_area_city(text)
+    reported = str(item.get("city") or "").strip()
+    city = find_service_area_city(reported)
+    if reported and not city:
+        return "", ""
+    if text_city:
+        if reported and city != text_city:
+            return "", ""
+        return text_city, ""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in ("reddit.com", "www.reddit.com", "old.reddit.com") and re.match(
+        r"^/r/saopaulo/comments/[^/]+", parsed.path, re.IGNORECASE,
+    ):
+        if city and city != "São Paulo":
+            return "", ""
+        return "São Paulo", "Reddit r/saopaulo community"
+
+    evidence = str(item.get("location_evidence") or "").strip()
+    evidence_url = str(item.get("location_evidence_url") or "").strip()
+    public_hosts = {
+        "threads.com", "www.threads.com", "threads.net", "www.threads.net",
+        "bsky.app", "facebook.com", "www.facebook.com",
+    }
+    if (
+        not city or find_service_area_city(evidence) != city or len(evidence) < 15
+        or evidence_url != url or host not in public_hosts
+        or parsed.username or parsed.password or parsed.port not in (None, 80, 443)
+    ):
+        return "", ""
+    stats.requests += 1
+    try:
+        response = httpx.get(
+            url, timeout=10.0, follow_redirects=False,
+            headers={"User-Agent": "ServiceAppLeadAgent/1.0"},
+        )
+        if not stats.http(response, "location evidence"):
+            return "", ""
+        page_text = html_lib.unescape(re.sub(r"<[^>]+>", " ", response.text))
+        def normalize(value: str) -> str:
+            return " ".join(value.casefold().split())
+        if (
+            normalize(evidence) not in normalize(page_text)
+            or normalize(text[:160]) not in normalize(page_text)
+            or str(item.get("post_date") or "") not in response.text
+        ):
+            return "", ""
+    except httpx.HTTPError as exc:
+        stats.error(f"location evidence: {type(exc).__name__}: {exc}")
+        return "", ""
+    return city, evidence
+
+
+def _ingest_search_items(
+    db: Database, items: List[Any], source: str, stats: CrawlStats,
+    max_results: int, max_age_days: int, threads_only: bool = False,
+) -> List[str]:
+    stats.fetched += len(items)
+    stats.not_evaluated += max(0, len(items) - max_results)
+    inserted = []
+    for item in items[:max_results]:
+        if not isinstance(item, dict):
+            stats.reject("invalid_item")
+            continue
+        date = str(item.get("post_date") or "")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or not is_recent_post_date(date, max_age_days):
+            stats.reject("stale_or_undated")
+            continue
+        url = str(item.get("author_url") or "").strip()
+        if not _is_valid_http_url(url) or (threads_only and not _is_threads_url(url)):
+            stats.reject("invalid_url")
+            continue
+        text = str(item.get("text") or "").strip()
+        reason = _service_request_rejection(text, require_geo=False)
+        if reason:
+            stats.reject(reason)
+            continue
+        city, evidence = _candidate_location(item, text, url, stats)
+        if not city:
+            stats.reject("unverified_location")
+            continue
+        post = RawPostIn(
+            source=f"{source} ({city}, {date}): {str(item.get('source') or 'Web')[:45]}",
+            text=text[:1000], author_url=url[:300],
+            author_name=str(item.get("author_name") or "Cliente")[:80],
+            language=str(item.get("language") or "pt")[:5],
+            location_city=city, location_evidence=evidence, post_date=date,
+        )
+        raw_id = _ingest_candidate(db, post, stats, city)
+        if raw_id:
+            inserted.append(raw_id)
+    return inserted
 
 
 def _build_gemini_sp_search_prompts(
@@ -477,27 +732,40 @@ def _build_gemini_sp_search_prompts(
     cutoff_str: str,
     max_age_days: int,
     max_results: int,
+    city_groups: Optional[List[List[str]]] = None,
 ) -> List[str]:
+    groups = city_groups or _rotating_city_groups(
+        offset=list(PROFESSIONS).index(slug) * 2,
+    )
     shared_rules = (
-        f"Today is {today_str}. Use Google Search to find ONLY public customer posts "
-        f"published between {cutoff_str} and {today_str} (at most {max_age_days} days old) "
-        f"from people seeking {cfg.label_pt} ({slug}) in São Paulo, Brazil. "
+        f"Today is {today_str}. Use Google Search to discover public customer posts. "
+        f"Prefer posts between {cutoff_str} and {today_str} (at most {max_age_days} days old) "
+        f"from people seeking {cfg.label_pt} ({slug}) in the specified municipalities, Brazil. "
         "Include only genuine customer requests, never provider ads or self-promotion. "
-        "Each result must have a verifiable public post URL and an exact publication date "
-        "in YYYY-MM-DD format; the original post text must mention its municipality; "
-        "omit results when any of these cannot be verified. "
+        "This is discovery, not final approval: return potential requests even if their "
+        "date or location cannot be confirmed, using null for unknown fields. "
+        "Never invent a date or location. Include the exact original public post URL; "
+        "use YYYY-MM-DD only for a verifiable publication date. "
+        "The location may be stated in the original post or "
+        "verified from its local community or post-specific page context. Never infer "
+        "location from the search query, service ads, footers or other posts. "
+        "Do not return directory pages, aggregated requests or testimonials. "
+        "The application will separately reject stale, undated or unlocated candidates. "
     )
     response_format = (
         f"Return ONLY a JSON array with up to {max_results} items and keys "
-        '"post_date", "city", "source", "text", "author_name", "author_url", and "language". '
+        '"post_date", "city", "source", "text", "author_name", "author_url", "language", '
+        '"location_evidence" and "location_evidence_url". If location is only in page '
+        "context, include the exact community/location excerpt and the original post URL "
+        "as location_evidence_url. "
         'Use the original request text, not an invented paraphrase. If none qualify, return [].'
     )
     keyword_sample = ", ".join(cfg.keywords_pt[:8])
-    area_cities = ", ".join(SAO_PAULO_AREA_CITIES)
     return [
         (
             shared_rules
-            + f"Search in São Paulo and these municipalities within 50 km of its center: {area_cities}. "
+            + f"Search each of these municipalities separately: {', '.join(groups[0])}. "
+            "Run at least one Google query containing each municipality name. "
             f"Search Reddit, Threads, Bluesky, public Facebook pages, local forums, OLX Brasil, "
             f"and X/Twitter for intent phrases such as 'procuro', 'preciso de', 'alguém indica', "
             f"'quem recomenda', 'estou procurando' and 'preciso contratar', paired with "
@@ -506,9 +774,10 @@ def _build_gemini_sp_search_prompts(
         ),
         (
             shared_rules
-            + f"Run a second, independent search across these nearby municipalities: "
-            f"{area_cities}. Search alternate service terms ({keyword_sample}) and customer "
-            "requests that mention the municipality in the original post text. "
+            + f"Search each of these municipalities separately: {', '.join(groups[1])}. "
+            "Run at least one Google query containing each municipality name. "
+            f"Search alternate service terms and problem descriptions ({keyword_sample}), "
+            "including requests where a verified local community provides the location. "
             "Look for requests using 'indicam', 'alguém conhece', 'alguém sabe', "
             "'orçamento' requested by a customer, and equivalent Portuguese wording. "
             + response_format
@@ -520,22 +789,24 @@ def crawl_gemini_google_search_saopaulo(
     db: Database,
     max_per_profession: int = 8,
     max_age_days: int = 30,
+    stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
     Oficjalny crawler oparty o wbudowane narzędzie Google Search w Gemini API
-    (5 000 darmowych zapytań/miesiąc na Gemini 3+, brak blokad 403).
     Wykonuje dwa uzupełniające się wyszukiwania dla każdego klastra w zasięgu 50 km,
     a następnie wymaga zweryfikowanej daty, publicznego URL-a i intencji klienta.
     """
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
     if not settings.gemini_api_key:
+        stats.error("Gemini Google Search: missing GEMINI_API_KEY")
         return inserted_ids
 
     try:
         from google import genai
         client = genai.Client(api_key=settings.gemini_api_key)
     except Exception as exc:
-        print(f"[crawl_gemini_google_search_saopaulo] Client init error: {exc}")
+        stats.error(f"Gemini client init: {type(exc).__name__}: {exc}")
         return inserted_ids
 
     now_utc = datetime.now(timezone.utc)
@@ -543,135 +814,118 @@ def crawl_gemini_google_search_saopaulo(
     cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
 
     for slug, cfg in PROFESSIONS.items():
-        counts = {"returned": 0, "stale_or_undated": 0, "invalid_url": 0, "not_request": 0}
+        query_start = len(stats.queries)
+        groups = _rotating_city_groups(list(PROFESSIONS).index(slug) * 2, now_utc)
+        for city in [city for group in groups for city in group]:
+            if city not in stats.planned_cities:
+                stats.planned_cities.append(city)
         prompts = _build_gemini_sp_search_prompts(
-            slug, cfg, today_str, cutoff_str, max_age_days, max_per_profession
+            slug, cfg, today_str, cutoff_str, max_age_days, max_per_profession, groups,
         )
         for prompt in prompts:
             try:
-                if hasattr(client, "interactions"):
-                    interaction = client.interactions.create(
-                        model=settings.gemini_model,
-                        input=prompt,
-                        tools=[{"type": "google_search"}],
-                        store=False,
-                    )
-                    raw_text = (interaction.output_text or "").strip()
-                else:
-                    from google.genai import types
-
-                    resp = client.models.generate_content(
-                        model=settings.gemini_model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            tools=[types.Tool(google_search=types.GoogleSearch())],
-                        ),
-                    )
-                    raw_text = (resp.text or "").strip()
+                raw_text = _run_gemini_search_prompt(prompt, stats, client)
             except Exception as exc:
-                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Gemini error: {type(exc).__name__}: {exc}")
+                stats.error(f"Gemini {slug}: {type(exc).__name__}: {exc}")
                 continue
 
             match = re.search(r"\[.*\]", raw_text, re.DOTALL)
             if not match:
-                print(f"[crawl_gemini_google_search_saopaulo:{slug}] No JSON array returned")
+                stats.error(f"Gemini {slug}: no JSON array returned")
                 continue
             try:
                 items = json.loads(match.group(0))
             except json.JSONDecodeError as exc:
-                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Invalid JSON array: {exc}")
+                stats.error(f"Gemini {slug}: invalid JSON array: {exc}")
                 continue
             if not isinstance(items, list):
                 continue
 
-            counts["returned"] += len(items)
-            for item in items[:max_per_profession]:
-                if not isinstance(item, dict):
-                    continue
-                post_date = item.get("post_date")
-                if not is_recent_post_date(post_date, max_age_days=max_age_days):
-                    counts["stale_or_undated"] += 1
-                    continue
-                author_url = str(item.get("author_url") or "").strip()
-                if not _is_valid_http_url(author_url):
-                    counts["invalid_url"] += 1
-                    continue
-                text = str(item.get("text") or "").strip()
-                city = find_service_area_city(text)
-                reported_city = find_service_area_city(str(item.get("city") or ""))
-                if (
-                    len(text) < 15
-                    or not city
-                    or reported_city != city
-                    or not _matches_sp_service_request(text, require_geo=True)
-                ):
-                    counts["not_request"] += 1
-                    continue
-                post = RawPostIn(
-                    source=f"Gemini GoogleSearch ({city}, {slug}, {post_date}): {str(item.get('source') or 'Web SP')[:45]}",
-                    text=text[:1000],
-                    author_name=str(item.get("author_name") or "Cliente SP")[:80],
-                    author_url=author_url[:300],
-                    language=str(item.get("language") or "pt")[:5],
-                )
-                res = ingest_raw_post(db, post)
-                if res["inserted"]:
-                    inserted_ids.append(res["id"])
-
-        print(f"[crawl_gemini_google_search_saopaulo:{slug}] {json.dumps(counts, ensure_ascii=False)}")
+            inserted_ids.extend(_ingest_search_items(
+                db, items, f"Gemini GoogleSearch {slug}", stats, max_per_profession, max_age_days,
+            ))
+        planned = [city for group in groups for city in group]
+        stats.coverage_by_category[slug] = {
+            "planned": planned,
+            "searched": [
+                city for city in stats.searched_cities
+                if any(_query_mentions_city(query, city) for query in stats.queries[query_start:])
+            ],
+        }
 
     return inserted_ids
 
 
-def crawl_google_news_rss_saopaulo(db: Database, max_age_days: int = 14) -> List[str]:
+def crawl_google_news_rss_saopaulo(
+    db: Database, max_age_days: int = 14, stats: Optional[CrawlStats] = None,
+) -> List[str]:
     """
     Darmowy monitor publicznych wzmianek w Google News RSS (ten sam mechanizm co Social-Groups-Bot),
     skupiony na zapytaniach o fachowców w São Paulo (0 zł, bez blokad 403).
     """
     inserted_ids: List[str] = []
-    city_query = " OR ".join(f'"{city}"' for city in SAO_PAULO_AREA_CITIES)
+    stats = stats or CrawlStats()
+    city_queries = [
+        " OR ".join(f'"{city}"' for city in group)
+        for group in _rotating_city_groups()
+    ]
+    stats.planned_cities.extend(city for group in _rotating_city_groups() for city in group)
     queries = [
-        f'("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") ({city_query})',
-        f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_query})',
-        f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_query})',
-        f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_query})',
+        f'("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") ({city_queries[0]})',
+        f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_queries[0]})',
+        f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_queries[1]})',
+        f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_queries[1]})',
     ]
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
 
     for q in queries:
+        stats.requests += 1
+        _record_search_queries([q], stats)
         url = f"https://news.google.com/rss/search?q={quote(q)}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
         try:
             resp = httpx.get(url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"}, timeout=10.0, follow_redirects=True)
-            if resp.status_code != 200 or "<item>" not in resp.text:
+            if not stats.http(resp, "Google News RSS"):
                 continue
             root = ET.fromstring(resp.text)
-        except Exception:
+        except (httpx.HTTPError, ET.ParseError) as exc:
+            stats.error(f"Google News RSS: {type(exc).__name__}: {exc}")
             continue
 
-        for item in root.findall(".//item")[:10]:
+        items = root.findall(".//item")
+        stats.fetched += len(items)
+        stats.not_evaluated += max(0, len(items) - 10)
+        for item in items[:10]:
             title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
             link = (item.findtext("link", default="") or "").strip()
             desc = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", default=""))).strip()
             pub_date = item.findtext("pubDate", default="")
-            if pub_date:
-                try:
-                    pub_ts = email.utils.parsedate_to_datetime(pub_date).timestamp()
-                    if pub_ts < cutoff_ts:
-                        continue
-                except Exception:
-                    pass
+            try:
+                published = email.utils.parsedate_to_datetime(pub_date)
+                if not cutoff_ts <= published.timestamp() <= datetime.now(timezone.utc).timestamp():
+                    stats.reject("stale_or_undated")
+                    continue
+            except (TypeError, ValueError, OverflowError):
+                stats.reject("stale_or_undated")
+                continue
             if not title or not link:
+                stats.reject("missing_title_or_url")
+                continue
+            text = f"{title}. {desc}".strip()
+            reason = _service_request_rejection(text)
+            if reason:
+                stats.reject(reason)
                 continue
             post = RawPostIn(
                 source="GoogleNews RSS (SP)",
-                text=f"{title}. {desc}".strip()[:1000],
+                text=text[:1000],
                 author_name="Cliente SP",
                 author_url=link[:300],
                 language="pt",
+                post_date=published.strftime("%Y-%m-%d"),
             )
-            res = ingest_raw_post(db, post)
-            if res["inserted"]:
-                inserted_ids.append(res["id"])
+            raw_id = _ingest_candidate(db, post, stats)
+            if raw_id:
+                inserted_ids.append(raw_id)
 
     return inserted_ids
 
@@ -704,10 +958,14 @@ _BLUESKY_QUERIES = [
 def _expanded_bluesky_queries(now_utc: Optional[datetime] = None) -> List[tuple[str, str]]:
     queries = list(_BLUESKY_QUERIES)
     queries.extend(
-        (f"alguém indica {cfg.keywords_pt[0]} São Paulo", "pt")
+        (cfg.keywords_pt[0], "pt")
         for cfg in PROFESSIONS.values()
         if cfg.keywords_pt
     )
+    queries.extend((query, "pt") for query in (
+        "indicasky", "quem indica", "me indiquem", "vazamento na pia",
+        "cano estourou", "disjuntor", "socorro chaveiro", "preciso consertar",
+    ))
     nearby_cities = [city for city in SAO_PAULO_AREA_CITIES if city != "São Paulo"]
     batch_size = 14
     batch_count = (len(nearby_cities) + batch_size - 1) // batch_size
@@ -813,30 +1071,36 @@ _BLUESKY_SP_GEO_TERMS = (
 )
 
 
-def _is_sao_paulo_bsky_post(
+def _bsky_post_rejection(
     handle: str,
     text: str,
     embed_uri: str,
     created_at: str,
     max_age_days: int,
-) -> bool:
+) -> str:
     """Waliduje, czy wpis z Bluesky to świeża, autentyczna prośba klienta z São Paulo."""
     if len(text) < 20 or not created_at:
-        return False
+        return "short_or_undated"
 
     lower_handle = handle.lower()
     if any(marker in lower_handle for marker in _BLUESKY_BOT_HANDLE_MARKERS):
-        return False
+        return "bot_author"
 
     lower_text = text.lower()
     lower_embed = embed_uri.lower()
     if any(dom in lower_text or dom in lower_embed for dom in _BLUESKY_NEWS_DOMAINS):
-        return False
+        return "news"
 
     if not is_recent_post_date(created_at[:10], max_age_days=max_age_days):
-        return False
+        return "stale_or_undated"
 
-    return _matches_sp_service_request(text, require_geo=True)
+    return _service_request_rejection(text, require_geo=True)
+
+
+def _is_sao_paulo_bsky_post(
+    handle: str, text: str, embed_uri: str, created_at: str, max_age_days: int,
+) -> bool:
+    return not _bsky_post_rejection(handle, text, embed_uri, created_at, max_age_days)
 
 
 def _build_bsky_post_url(uri: str, handle: str) -> str:
@@ -849,17 +1113,24 @@ def _build_bsky_post_url(uri: str, handle: str) -> str:
 def crawl_bluesky_saopaulo(
     db: Database,
     max_age_days: int = 14,
-    limit_per_query: int = 25,
+    limit_per_query: int = 50,
+    stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
     Darmowy crawler na publiczne API Bluesky (`api.bsky.app/xrpc/app.bsky.feed.searchPosts`).
     Bez logowania i bez parametru `cursor` (który powoduje 403).
     """
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
     since_iso = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     seen_uris: set[str] = set()
 
     for query_str, lang_code in _expanded_bluesky_queries():
+        stats.requests += 1
+        stats.queries.append(query_str)
+        query_city = find_service_area_city(query_str)
+        if query_city and query_city not in stats.searched_cities:
+            stats.searched_cities.append(query_city)
         try:
             resp = httpx.get(
                 BLUESKY_SEARCH_URL,
@@ -868,22 +1139,27 @@ def crawl_bluesky_saopaulo(
                     "sort": "latest",
                     "limit": limit_per_query,
                     "since": since_iso,
-                    "lang": lang_code,
                 },
                 headers={"User-Agent": "ServiceAppLeadAgent/1.0 (+https://serviceapp.mobi)"},
                 timeout=8.0,
             )
-            if resp.status_code != 200:
+            if not stats.http(resp, "Bluesky"):
                 continue
             posts = resp.json().get("posts", [])
-        except Exception:
+        except (httpx.HTTPError, ValueError) as exc:
+            stats.error(f"Bluesky: {type(exc).__name__}: {exc}")
             continue
+        stats.fetched += len(posts)
 
         for post_obj in posts:
             if not isinstance(post_obj, dict):
+                stats.reject("invalid_item")
                 continue
             uri = str(post_obj.get("uri") or "").strip()
             if not uri or uri in seen_uris:
+                stats.duplicates += bool(uri)
+                if not uri:
+                    stats.reject("missing_uri")
                 continue
             seen_uris.add(uri)
 
@@ -901,7 +1177,9 @@ def crawl_bluesky_saopaulo(
             external = embed.get("external") or {}
             embed_uri = str(external.get("uri") or "").strip()
 
-            if not _is_sao_paulo_bsky_post(handle, text, embed_uri, created_at, max_age_days):
+            reason = _bsky_post_rejection(handle, text, embed_uri, created_at, max_age_days)
+            if reason:
+                stats.reject(reason)
                 continue
 
             post_url = _build_bsky_post_url(uri, handle)
@@ -911,10 +1189,11 @@ def crawl_bluesky_saopaulo(
                 author_name=(display_name or handle or "Cliente Bluesky")[:80],
                 author_url=post_url[:300],
                 language=detected_lang,
+                post_date=created_at[:10],
             )
-            res = ingest_raw_post(db, raw_post)
-            if res["inserted"]:
-                inserted_ids.append(res["id"])
+            raw_id = _ingest_candidate(db, raw_post, stats)
+            if raw_id:
+                inserted_ids.append(raw_id)
 
     return inserted_ids
 
@@ -928,9 +1207,10 @@ _THREADS_QUERIES = (
 
 
 def _threads_queries_for_area() -> tuple[str, ...]:
-    city_terms = " OR ".join(f'"{city}"' for city in SAO_PAULO_AREA_CITIES)
+    groups = _rotating_city_groups()
     queries = []
-    for query in _THREADS_QUERIES:
+    for index, query in enumerate(_THREADS_QUERIES):
+        city_terms = " OR ".join(f'"{city}"' for city in groups[index % 2])
         query = query.replace('("São Paulo" OR "SP")', f'({city_terms} OR "SP")')
         query = query.replace('"Sao Paulo"', f"({city_terms})")
         queries.append(query)
@@ -938,8 +1218,11 @@ def _threads_queries_for_area() -> tuple[str, ...]:
 
 
 def _is_threads_url(url: str) -> bool:
-    u = (url or "").lower()
-    return "threads.com" in u or "threads.net" in u
+    if not _is_valid_http_url(url):
+        return False
+    return (urlparse(url).hostname or "").lower() in (
+        "threads.com", "www.threads.com", "threads.net", "www.threads.net",
+    )
 
 
 def _extract_threads_author(url: str) -> str:
@@ -947,17 +1230,57 @@ def _extract_threads_author(url: str) -> str:
     return m.group(1) if m else "Cliente Threads SP"
 
 
-def _run_gemini_search_prompt(prompt: str) -> str:
+def _record_search_queries(queries: List[str], stats: CrawlStats) -> None:
+    for query in queries:
+        stats.queries.append(query)
+        for city in SAO_PAULO_AREA_CITIES:
+            if _query_mentions_city(query, city) and city not in stats.searched_cities:
+                stats.searched_cities.append(city)
+
+
+def _query_mentions_city(query: str, city: str) -> bool:
+    return bool(re.search(
+        rf"(?<![\w-]){re.escape(_normalize_place_name(city))}(?![\w-])",
+        _normalize_place_name(query),
+    ))
+
+
+def _run_gemini_search_prompt(
+    prompt: str, stats: Optional[CrawlStats] = None, client: Any = None,
+) -> str:
     from google import genai
 
-    client = genai.Client(api_key=settings.gemini_api_key)
+    stats = stats or CrawlStats()
+    stats.requests += 1
+    client = client or genai.Client(api_key=settings.gemini_api_key)
     if hasattr(client, "interactions"):
         interaction = client.interactions.create(
             model=settings.gemini_model,
             input=prompt,
             tools=[{"type": "google_search"}],
             store=False,
+            timeout=90,
         )
+        if hasattr(interaction, "model_dump"):
+            data = interaction.model_dump(mode="json")
+            queries = []
+
+            def collect(value: Any) -> None:
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        if key in ("queries", "search_queries") and isinstance(item, list):
+                            queries.extend(query for query in item if isinstance(query, str))
+                        collect(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        collect(item)
+
+            collect(data.get("steps", []))
+            _record_search_queries(queries, stats)
+            if data.get("status") != "completed" or data.get("errors"):
+                raise RuntimeError(f"Gemini incomplete or failed interaction: {data.get('status')}")
+            if not queries:
+                raise RuntimeError("Gemini returned no Google Search query metadata")
         return (interaction.output_text or "").strip()
 
     from google.genai import types
@@ -967,8 +1290,17 @@ def _run_gemini_search_prompt(prompt: str) -> str:
         contents=prompt,
         config=types.GenerateContentConfig(
             tools=[types.Tool(google_search=types.GoogleSearch())],
+            http_options=types.HttpOptions(timeout=90000),
         ),
     )
+    queries = [
+        query for candidate in resp.candidates or []
+        if candidate.grounding_metadata
+        for query in candidate.grounding_metadata.web_search_queries or []
+    ]
+    _record_search_queries(queries, stats)
+    if not queries:
+        raise RuntimeError("Gemini returned no Google Search query metadata")
     return (resp.text or "").strip()
 
 
@@ -976,6 +1308,7 @@ def crawl_threads_saopaulo(
     db: Database,
     max_age_days: int = 14,
     max_results_per_query: int = 10,
+    stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
     Crawler dla publicznych postów Threads (`threads.com` / `threads.net`) w São Paulo:
@@ -984,110 +1317,97 @@ def crawl_threads_saopaulo(
     3. Fallback Gemini Google Search (`GEMINI_API_KEY`) dla zapytań Threads SP.
     """
     inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
+    groups = _rotating_city_groups()
+    stats.planned_cities.extend(city for group in groups for city in group)
 
     if settings.brave_search_api_key or settings.serper_api_key:
         backend_label = "Brave" if settings.brave_search_api_key else "Serper"
         freshness = "pw" if max_age_days <= 7 else "pm"
         tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
         for q in _threads_queries_for_area():
+            _record_search_queries([q], stats)
             hits = (
-                _search_brave_web(q, max_results=max_results_per_query, freshness=freshness)
+                _search_brave_web(q, max_results=max_results_per_query, freshness=freshness, stats=stats)
                 if settings.brave_search_api_key
-                else _search_serper_web(q, max_results=max_results_per_query, tbs=tbs)
+                else _search_serper_web(q, max_results=max_results_per_query, tbs=tbs, stats=stats)
             )
-            for hit in hits:
-                url = hit.get("url") or ""
-                if not _is_threads_url(url):
-                    continue
-                full_text = f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ").strip()
-                if not _matches_sp_service_request(full_text, require_geo=True):
-                    continue
-                is_en = any(t in full_text.lower() for t in ("looking for", "anyone recommend", "electrician", "plumber"))
-                post = RawPostIn(
-                    source=f"Threads SP ({backend_label})",
-                    text=full_text[:1000],
-                    author_name=_extract_threads_author(url)[:80],
-                    author_url=url[:300],
-                    language="en" if is_en else "pt",
-                )
-                res = ingest_raw_post(db, post)
-                if res["inserted"]:
-                    inserted_ids.append(res["id"])
+            items = [
+                {
+                    **hit, "author_url": hit.get("url") or "",
+                    "author_name": _extract_threads_author(hit.get("url") or ""),
+                    "text": f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ").strip(),
+                }
+                for hit in hits
+            ]
+            inserted_ids.extend(_ingest_search_items(
+                db, items, f"Threads SP ({backend_label})", stats,
+                max_results_per_query, max_age_days, threads_only=True,
+            ))
         return inserted_ids
 
     if not settings.gemini_api_key:
+        stats.error("Threads: no Gemini, Brave or Serper API key")
         return inserted_ids
 
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
-    area_cities = ", ".join(SAO_PAULO_AREA_CITIES)
 
     prompts = [
         (
             "home_services",
             f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
-            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in these municipalities within 50 km of São Paulo: "
-            f"{area_cities}. The original post text must mention its municipality. Find people looking for "
+            f"to discover public customer requests, preferably published between {cutoff_str} and {today_str}, in these municipalities: "
+            f"{', '.join(groups[0])}. Run a separate search containing each municipality name. "
+            "Location may be in the original text or verified post-specific page context. "
+            "For contextual locations include city, location_evidence (exact page excerpt), "
+            "and location_evidence_url (the original post URL). Never infer location from the query. Find people looking for "
             f"home service professionals (eletricista, encanador, chaveiro, ar condicionado, marido de aluguel, diarista, pintor, pedreiro). "
             f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
             f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
-            f"If none found, return []."
+            "Return potential requests with null for unverifiable dates or locations; never invent them. "
+            "Do not return aggregated listings or testimonials. The app verifies freshness separately. If none found, return []."
         ),
         (
             "moving_auto_expats",
             f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
-            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in these municipalities within 50 km of São Paulo: "
-            f"{area_cities}. The original post text must mention its municipality. Find people looking for "
+            f"to discover public customer requests, preferably published between {cutoff_str} and {today_str}, in these municipalities: "
+            f"{', '.join(groups[1])}. Run a separate search containing each municipality name. "
+            "Location may be in the original text or verified post-specific page context. "
+            "For contextual locations include city, location_evidence (exact page excerpt), "
+            "and location_evidence_url (the original post URL). Never infer location from the query. Find people looking for "
             f"frete/mudança, mecânico, veterinário, jardineiro, conserto de celular, OR English-speaking expats in São Paulo asking for service recommendations. "
             f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
             f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
-            f"If none found, return []."
+            "Return potential requests with null for unverifiable dates or locations; never invent them. "
+            "Do not return aggregated listings or testimonials. The app verifies freshness separately. If none found, return []."
         ),
     ]
 
     for tag, prompt in prompts:
         try:
-            raw_text = _run_gemini_search_prompt(prompt)
+            raw_text = _run_gemini_search_prompt(prompt, stats)
         except Exception as exc:
-            print(f"[crawl_threads_saopaulo:{tag}] Gemini error: {type(exc).__name__}: {exc}")
+            stats.error(f"Threads {tag}: {type(exc).__name__}: {exc}")
             continue
 
         match = re.search(r"\[.*\]", raw_text, re.DOTALL)
         if not match:
+            stats.error(f"Threads {tag}: no JSON array")
             continue
         try:
             items = json.loads(match.group(0))
-        except Exception:
+        except json.JSONDecodeError as exc:
+            stats.error(f"Threads {tag}: invalid JSON: {exc}")
             continue
         if not isinstance(items, list):
             continue
 
-        for item in items[:max_results_per_query]:
-            if not isinstance(item, dict):
-                continue
-            post_date = item.get("post_date")
-            if not is_recent_post_date(post_date, max_age_days=max_age_days):
-                continue
-            author_url = str(item.get("author_url") or "").strip()
-            text = str(item.get("text") or "").strip()
-            if (
-                not _is_threads_url(author_url)
-                or len(text) < 15
-                or not find_service_area_city(text)
-            ):
-                continue
-            author_name = str(item.get("author_name") or "").strip() or _extract_threads_author(author_url)
-            post = RawPostIn(
-                source=f"Threads SP (Gemini, {post_date})",
-                text=text[:1000],
-                author_name=author_name[:80],
-                author_url=author_url[:300],
-                language=str(item.get("language") or "pt")[:5].lower(),
-            )
-            res = ingest_raw_post(db, post)
-            if res["inserted"]:
-                inserted_ids.append(res["id"])
+        inserted_ids.extend(_ingest_search_items(
+            db, items, "Threads SP (Gemini)", stats,
+            max_results_per_query, max_age_days, threads_only=True,
+        ))
 
     return inserted_ids
 

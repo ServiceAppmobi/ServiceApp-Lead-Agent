@@ -11,7 +11,11 @@
 - `chaveiro` (Ślusarz 24h)
 - `marido_de_aluguel` (Złota rączka)
 
-Wyszukiwanie Gemini wykonuje dwa różne przebiegi dla każdej kategorii: po frazach intencji klienta oraz po synonimach usług i nazwach miast. Do dalszego przetwarzania przechodzą tylko świeże wpisy z dokładną datą, publicznym URL-em, lokalizacją na obsługiwanym obszarze i treścią wskazującą na realne zapotrzebowanie. Raport Actions pokazuje liczbę nowych wpisów znalezionych przez każde źródło.
+Wyszukiwanie Gemini wykonuje dwa przebiegi dla każdej kategorii, każdy dla rotowanej grupy maksymalnie 4 miast. Plan obejmuje wszystkie 43 miasta dla każdej kategorii w ciągu 6 kolejnych zaplanowanych uruchomień, bez zwiększania liczby 24 wywołań Gemini na cykl. Raport odróżnia miasta zaplanowane od nazw miast w rzeczywiście wykonanych zapytaniach Google; obecność nazwy w zapytaniu nie gwarantuje pobrania wszystkich wpisów z miasta.
+
+Odkrywanie kandydatów jest oddzielone od zatwierdzania: Gemini może zwrócić potencjalną prośbę z nieznaną datą, ale aplikacja odrzuca ją przed zapisem leada. Wymagane pozostają świeżość, dokładna data, publiczny URL i rzeczywista intencja klienta. Lokalizację można potwierdzić treścią wpisu, lokalną społecznością Reddit `r/saopaulo` lub sprawdzonym fragmentem tej samej publicznej strony wpisu na Threads, Bluesky lub Facebook. Sama nazwa miasta w zapytaniu nie jest dowodem lokalizacji; oryginalny tekst nie jest zmieniany.
+
+Bluesky wyszukuje także nazwy usług bez miasta, potoczne prośby i opisy problemów; nie wymaga oznaczenia języka przez autora. Nadal odrzuca spam, wiadomości, stare wpisy i prośby bez lokalizacji. Raport Actions i raport e-mail pokazują lejek każdego źródła: pobrane wpisy, kandydatów po filtrach, nowe wpisy, duplikaty, zatwierdzone leady, statusy HTTP i przyczyny odrzucenia oraz wyniki według miasta. `not_evaluated` oznacza wyniki ponad limit przetwarzania, a `duplicates` obejmuje również powtarzające się wpisy w odpowiedziach na różne zapytania.
 
 Wiadomości wysyłane przez `--test-email` używają bezpośrednich linków do landing page (`SERVICEAPP_DOWNLOAD_URL`), bez śledzenia kliknięć i otwarć. Zwykłe wiadomości zachowują dotychczasowy tracking.
 

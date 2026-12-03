@@ -10,6 +10,7 @@ from app.config import (
     SAO_PAULO_AREA_CITIES,
     SAO_PAULO_NEIGHBORHOODS,
     find_service_area_city,
+    matches_service_keyword,
     settings,
 )
 from app.database import Database, utc_now_iso
@@ -133,7 +134,7 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
     category = "outro"
     best_hits = 0
     for slug, cfg in PROFESSIONS.items():
-        hits = sum(1 for kw in cfg.keywords_pt if kw in low)
+        hits = sum(1 for kw in cfg.keywords_pt if matches_service_keyword(low, kw))
         # Obsługa angielskich słów kluczowych dla expatów
         if slug == "eletricista" and any(w in low for w in ("electrician", "rewire", "outlets", "lights")):
             hits += 2
@@ -244,12 +245,19 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
     created_leads: List[Dict[str, Any]] = []
 
     for post in raw_posts:
-        cleaned, engine, _err = _clean_with_gemini(post["text"])
+        context_city = (
+            find_service_area_city(post.get("location_city") or "")
+            if post.get("location_evidence") else ""
+        )
+        cleaning_text = post["text"]
+        if context_city:
+            cleaning_text += f"\nContexto de localização verificado da postagem: {context_city}."
+        cleaned, engine, _err = _clean_with_gemini(cleaning_text)
         if cleaned is None:
-            cleaned = _clean_with_heuristic(post["text"], post.get("language", "pt"))
+            cleaned = _clean_with_heuristic(cleaning_text, post.get("language", "pt"))
             engine = "heuristic_fallback"
 
-        detected_city = find_service_area_city(post["text"])
+        detected_city = find_service_area_city(post["text"]) or context_city
         if detected_city:
             cleaned.city = detected_city
             cleaned.has_location = True
@@ -257,6 +265,7 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
             model_city = find_service_area_city(cleaned.city)
             if model_city:
                 cleaned.city = model_city
+                cleaned.has_location = _clean_with_heuristic(post["text"]).has_location
             else:
                 cleaned.has_location = False
 

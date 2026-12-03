@@ -120,6 +120,10 @@ class Database:
                 );
                 """
             )
+            raw_columns = {row["name"] for row in conn.execute("PRAGMA table_info(raw_posts)")}
+            for column in ("location_city", "location_evidence", "post_date"):
+                if column not in raw_columns:
+                    conn.execute(f"ALTER TABLE raw_posts ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
 
     def fetch_all(self, query: str, params: tuple = ()) -> List[Dict[str, Any]]:
         with self.connect() as conn:
