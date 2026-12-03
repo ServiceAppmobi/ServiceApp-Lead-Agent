@@ -5,7 +5,13 @@ from typing import Any, Dict, List
 
 import httpx
 
-from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
+from app.config import (
+    PROFESSIONS,
+    SAO_PAULO_AREA_CITIES,
+    SAO_PAULO_NEIGHBORHOODS,
+    find_service_area_city,
+    settings,
+)
 from app.database import Database
 
 
@@ -55,7 +61,18 @@ def normalize_aws_provider(item: Dict[str, Any]) -> Dict[str, Any]:
     neighborhood = _first_str(
         item, "neighborhood", "Neighborhood", "bairro", "Bairro", "address1_line2", "Address1_Line2", default="Centro"
     )
-    default_lat, default_lng = SAO_PAULO_NEIGHBORHOODS.get(neighborhood, SAO_PAULO_NEIGHBORHOODS["Centro"])
+    city_raw = _first_str(
+        item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City", default="São Paulo"
+    )
+    city = find_service_area_city(city_raw) or city_raw
+    if city == "São Paulo":
+        default_lat, default_lng = SAO_PAULO_NEIGHBORHOODS.get(
+            neighborhood, SAO_PAULO_NEIGHBORHOODS["Centro"]
+        )
+    else:
+        default_lat, default_lng = SAO_PAULO_AREA_CITIES.get(
+            city, SAO_PAULO_NEIGHBORHOODS["Centro"]
+        )
     pid = _first_str(
         item, "provider_id", "id", "Id", "contactid", "accountid",
         default=f"aws_{hashlib.sha256(email.encode()).hexdigest()[:10]}" if email else "",
@@ -76,7 +93,7 @@ def normalize_aws_provider(item: Dict[str, Any]) -> Dict[str, Any]:
         "email": email,
         "phone": _first_str(item, "phone", "Phone", "telephone1", "Telephone1", "mobilephone", "MobilePhone"),
         "service_category": _normalize_category(raw_cat),
-        "city": _first_str(item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City", default="São Paulo"),
+        "city": city,
         "neighborhood": neighborhood,
         "lat": float(lat_raw) if lat_raw is not None else default_lat,
         "lng": float(lng_raw) if lng_raw is not None else default_lng,

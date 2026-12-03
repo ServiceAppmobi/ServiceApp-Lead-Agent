@@ -8,11 +8,18 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
-from app.config import INTENT_KEYWORDS, PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
+from app.config import (
+    INTENT_KEYWORDS,
+    PROFESSIONS,
+    SAO_PAULO_AREA_CITIES,
+    SAO_PAULO_NEIGHBORHOODS,
+    find_service_area_city,
+    settings,
+)
 from app.database import Database, utc_now_iso
 from app.models import RawPostIn
 from app.modules.provider_discovery import _ddg_html_search
@@ -100,7 +107,26 @@ def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
 
     all_intent_phrases = [kw.lower() for kws in INTENT_KEYWORDS.values() for kw in kws]
     all_intent_phrases.extend(_BLUESKY_INTENT_EXTRA)
-    all_intent_phrases.extend(("anyone recommend", "recommend a ", "recommend an ", "anyone know", "need a ", "need an ", "looking for"))
+    all_intent_phrases.extend(
+        (
+            "anyone recommend",
+            "recommend a ",
+            "recommend an ",
+            "anyone know",
+            "need a ",
+            "need an ",
+            "looking for",
+            "procurando por",
+            "estou procurando",
+            "alguém conhece",
+            "alguem conhece",
+            "alguém sabe",
+            "alguem sabe",
+            "indicam",
+            "preciso contratar",
+            "precisa contratar",
+        )
+    )
     if not any(phrase in lower_text for phrase in all_intent_phrases):
         return False
 
@@ -122,6 +148,7 @@ def _matches_sp_service_request(text: str, require_geo: bool = True) -> bool:
         any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
         or bool(re.search(r"\bsp\b", lower_text))
         or any(nb in lower_text for nb in neighborhood_terms)
+        or bool(find_service_area_city(text))
     )
 
 
@@ -438,16 +465,67 @@ def is_recent_post_date(post_date_str: Optional[str], max_age_days: int = 30) ->
     return False
 
 
+def _is_valid_http_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def _build_gemini_sp_search_prompts(
+    slug: str,
+    cfg: Any,
+    today_str: str,
+    cutoff_str: str,
+    max_age_days: int,
+    max_results: int,
+) -> List[str]:
+    shared_rules = (
+        f"Today is {today_str}. Use Google Search to find ONLY public customer posts "
+        f"published between {cutoff_str} and {today_str} (at most {max_age_days} days old) "
+        f"from people seeking {cfg.label_pt} ({slug}) in São Paulo, Brazil. "
+        "Include only genuine customer requests, never provider ads or self-promotion. "
+        "Each result must have a verifiable public post URL and an exact publication date "
+        "in YYYY-MM-DD format; the original post text must mention its municipality; "
+        "omit results when any of these cannot be verified. "
+    )
+    response_format = (
+        f"Return ONLY a JSON array with up to {max_results} items and keys "
+        '"post_date", "city", "source", "text", "author_name", "author_url", and "language". '
+        'Use the original request text, not an invented paraphrase. If none qualify, return [].'
+    )
+    keyword_sample = ", ".join(cfg.keywords_pt[:8])
+    area_cities = ", ".join(SAO_PAULO_AREA_CITIES)
+    return [
+        (
+            shared_rules
+            + f"Search in São Paulo and these municipalities within 50 km of its center: {area_cities}. "
+            f"Search Reddit, Threads, Bluesky, public Facebook pages, local forums, OLX Brasil, "
+            f"and X/Twitter for intent phrases such as 'procuro', 'preciso de', 'alguém indica', "
+            f"'quem recomenda', 'estou procurando' and 'preciso contratar', paired with "
+            f"{cfg.label_pt} and its service terms ({keyword_sample}). "
+            + response_format
+        ),
+        (
+            shared_rules
+            + f"Run a second, independent search across these nearby municipalities: "
+            f"{area_cities}. Search alternate service terms ({keyword_sample}) and customer "
+            "requests that mention the municipality in the original post text. "
+            "Look for requests using 'indicam', 'alguém conhece', 'alguém sabe', "
+            "'orçamento' requested by a customer, and equivalent Portuguese wording. "
+            + response_format
+        ),
+    ]
+
+
 def crawl_gemini_google_search_saopaulo(
     db: Database,
-    max_per_profession: int = 5,
+    max_per_profession: int = 8,
     max_age_days: int = 30,
 ) -> List[str]:
     """
     Oficjalny crawler oparty o wbudowane narzędzie Google Search w Gemini API
     (5 000 darmowych zapytań/miesiąc na Gemini 3+, brak blokad 403).
-    Wykonuje osobne, celowane wyszukiwanie dla KAŻDEGO z 12 klastrów w São Paulo
-    z twardym filtrem świeżości (wyłącznie ostatnie `max_age_days` dni).
+    Wykonuje dwa uzupełniające się wyszukiwania dla każdego klastra w zasięgu 50 km,
+    a następnie wymaga zweryfikowanej daty, publicznego URL-a i intencji klienta.
     """
     inserted_ids: List[str] = []
     if not settings.gemini_api_key:
@@ -465,83 +543,82 @@ def crawl_gemini_google_search_saopaulo(
     cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
 
     for slug, cfg in PROFESSIONS.items():
-        kw_sample = ", ".join(cfg.keywords_pt[:5])
-        prompt = (
-            f"Today is {today_str}. Use Google Search with the date operator `after:{cutoff_str}` to find ONLY FRESH, RECENT "
-            f"public posts (published between {cutoff_str} and {today_str} — NEVER older than {max_age_days} days!) "
-            f"from people in São Paulo, Brazil (including Pinheiros, Moema, Vila Mariana, Itaim Bibi, Tatuapé, Santana, Brooklin, Perdizes, Paulista) "
-            f"who are LOOKING FOR a {cfg.label_pt} ({slug}). "
-            f"Search across Reddit (r/saopaulo, r/brasil, r/AskBrazil, r/expats), Threads (threads.com and threads.net), Bluesky, public Facebook pages/groups, local Brazilian forums, OLX Brasil, and X/Twitter using queries like: "
-            f"`procuro {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, "
-            f"`alguém indica {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, "
-            f"`preciso de {cfg.label_pt.lower()} São Paulo after:{cutoff_str}`, or ({kw_sample}). "
-            f"STRICT RULES: "
-            f"1) EXCLUDE any post older than {cutoff_str} (no 2019/2020/2021/2022/2023/2024/2025 threads!). "
-            f"2) EXCLUDE ads from companies offering services — include ONLY real customer requests. "
-            f"3) Every item MUST include exact `post_date` in YYYY-MM-DD format. If date is unknown or older than {cutoff_str}, OMIT it. "
-            f"Return ONLY a JSON array (up to {max_per_profession} items) with keys: "
-            f'[{{"source": "site/forum", "post_date": "YYYY-MM-DD", "text": "customer request in Portuguese mentioning São Paulo and neighborhood if available", '
-            f'"author_name": "author or Cliente SP", "author_url": "exact public URL", "language": "pt"}}]. '
-            f"If no fresh posts from the last {max_age_days} days exist, return []."
+        counts = {"returned": 0, "stale_or_undated": 0, "invalid_url": 0, "not_request": 0}
+        prompts = _build_gemini_sp_search_prompts(
+            slug, cfg, today_str, cutoff_str, max_age_days, max_per_profession
         )
+        for prompt in prompts:
+            try:
+                if hasattr(client, "interactions"):
+                    interaction = client.interactions.create(
+                        model=settings.gemini_model,
+                        input=prompt,
+                        tools=[{"type": "google_search"}],
+                        store=False,
+                    )
+                    raw_text = (interaction.output_text or "").strip()
+                else:
+                    from google.genai import types
 
-        try:
-            if hasattr(client, "interactions"):
-                interaction = client.interactions.create(
-                    model=settings.gemini_model,
-                    input=prompt,
-                    tools=[{"type": "google_search"}],
-                    store=False,
+                    resp = client.models.generate_content(
+                        model=settings.gemini_model,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            tools=[types.Tool(google_search=types.GoogleSearch())],
+                        ),
+                    )
+                    raw_text = (resp.text or "").strip()
+            except Exception as exc:
+                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Gemini error: {type(exc).__name__}: {exc}")
+                continue
+
+            match = re.search(r"\[.*\]", raw_text, re.DOTALL)
+            if not match:
+                print(f"[crawl_gemini_google_search_saopaulo:{slug}] No JSON array returned")
+                continue
+            try:
+                items = json.loads(match.group(0))
+            except json.JSONDecodeError as exc:
+                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Invalid JSON array: {exc}")
+                continue
+            if not isinstance(items, list):
+                continue
+
+            counts["returned"] += len(items)
+            for item in items[:max_per_profession]:
+                if not isinstance(item, dict):
+                    continue
+                post_date = item.get("post_date")
+                if not is_recent_post_date(post_date, max_age_days=max_age_days):
+                    counts["stale_or_undated"] += 1
+                    continue
+                author_url = str(item.get("author_url") or "").strip()
+                if not _is_valid_http_url(author_url):
+                    counts["invalid_url"] += 1
+                    continue
+                text = str(item.get("text") or "").strip()
+                city = find_service_area_city(text)
+                reported_city = find_service_area_city(str(item.get("city") or ""))
+                if (
+                    len(text) < 15
+                    or not city
+                    or reported_city != city
+                    or not _matches_sp_service_request(text, require_geo=True)
+                ):
+                    counts["not_request"] += 1
+                    continue
+                post = RawPostIn(
+                    source=f"Gemini GoogleSearch ({city}, {slug}, {post_date}): {str(item.get('source') or 'Web SP')[:45]}",
+                    text=text[:1000],
+                    author_name=str(item.get("author_name") or "Cliente SP")[:80],
+                    author_url=author_url[:300],
+                    language=str(item.get("language") or "pt")[:5],
                 )
-                raw_text = (interaction.output_text or "").strip()
-            else:
-                from google.genai import types
+                res = ingest_raw_post(db, post)
+                if res["inserted"]:
+                    inserted_ids.append(res["id"])
 
-                resp = client.models.generate_content(
-                    model=settings.gemini_model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        tools=[types.Tool(google_search=types.GoogleSearch())],
-                    ),
-                )
-                raw_text = (resp.text or "").strip()
-        except Exception as exc:
-            print(f"[crawl_gemini_google_search_saopaulo:{slug}] Gemini error: {type(exc).__name__}: {exc}")
-            continue
-
-        match = re.search(r"\[.*\]", raw_text, re.DOTALL)
-        if not match:
-            print(f"[crawl_gemini_google_search_saopaulo:{slug}] No JSON array. Raw: {raw_text[:200]}")
-            continue
-
-        try:
-            items = json.loads(match.group(0))
-        except Exception:
-            continue
-
-        if not isinstance(items, list):
-            continue
-
-        for item in items[:max_per_profession]:
-            if not isinstance(item, dict):
-                continue
-            post_date = item.get("post_date")
-            if not is_recent_post_date(post_date, max_age_days=max_age_days):
-                print(f"[crawl_gemini_google_search_saopaulo:{slug}] Skipped stale/undated post: date={post_date!r}")
-                continue
-            text = str(item.get("text") or "").strip()
-            if len(text) < 15:
-                continue
-            post = RawPostIn(
-                source=f"Gemini GoogleSearch ({slug}, {post_date}): {str(item.get('source') or 'Web SP')[:45]}",
-                text=text[:1000],
-                author_name=str(item.get("author_name") or "Cliente SP")[:80],
-                author_url=str(item.get("author_url") or "")[:300],
-                language=str(item.get("language") or "pt")[:5],
-            )
-            res = ingest_raw_post(db, post)
-            if res["inserted"]:
-                inserted_ids.append(res["id"])
+        print(f"[crawl_gemini_google_search_saopaulo:{slug}] {json.dumps(counts, ensure_ascii=False)}")
 
     return inserted_ids
 
@@ -552,11 +629,12 @@ def crawl_google_news_rss_saopaulo(db: Database, max_age_days: int = 14) -> List
     skupiony na zapytaniach o fachowców w São Paulo (0 zł, bez blokad 403).
     """
     inserted_ids: List[str] = []
+    city_query = " OR ".join(f'"{city}"' for city in SAO_PAULO_AREA_CITIES)
     queries = [
-        '("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") "São Paulo"',
-        '("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") "São Paulo"',
-        '("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") "São Paulo"',
-        '("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") "São Paulo"',
+        f'("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") ({city_query})',
+        f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_query})',
+        f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_query})',
+        f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_query})',
     ]
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
 
@@ -621,6 +699,24 @@ _BLUESKY_QUERIES = [
     ("conserto celular sp", "pt"),
     ("looking for sao paulo", "en"),
 ]
+
+
+def _expanded_bluesky_queries(now_utc: Optional[datetime] = None) -> List[tuple[str, str]]:
+    queries = list(_BLUESKY_QUERIES)
+    queries.extend(
+        (f"alguém indica {cfg.keywords_pt[0]} São Paulo", "pt")
+        for cfg in PROFESSIONS.values()
+        if cfg.keywords_pt
+    )
+    nearby_cities = [city for city in SAO_PAULO_AREA_CITIES if city != "São Paulo"]
+    batch_size = 14
+    batch_count = (len(nearby_cities) + batch_size - 1) // batch_size
+    current_hour = (now_utc or datetime.now(timezone.utc)).hour
+    batch_index = (current_hour // 3) % batch_count
+    start = batch_index * batch_size
+    for city in nearby_cities[start : start + batch_size]:
+        queries.append((f"alguém indica {city}", "pt"))
+    return list(dict.fromkeys(queries))
 
 _BLUESKY_BOT_HANDLE_MARKERS = (
     "bot",
@@ -763,7 +859,7 @@ def crawl_bluesky_saopaulo(
     since_iso = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     seen_uris: set[str] = set()
 
-    for query_str, lang_code in _BLUESKY_QUERIES:
+    for query_str, lang_code in _expanded_bluesky_queries():
         try:
             resp = httpx.get(
                 BLUESKY_SEARCH_URL,
@@ -831,6 +927,16 @@ _THREADS_QUERIES = (
 )
 
 
+def _threads_queries_for_area() -> tuple[str, ...]:
+    city_terms = " OR ".join(f'"{city}"' for city in SAO_PAULO_AREA_CITIES)
+    queries = []
+    for query in _THREADS_QUERIES:
+        query = query.replace('("São Paulo" OR "SP")', f'({city_terms} OR "SP")')
+        query = query.replace('"Sao Paulo"', f"({city_terms})")
+        queries.append(query)
+    return tuple(queries)
+
+
 def _is_threads_url(url: str) -> bool:
     u = (url or "").lower()
     return "threads.com" in u or "threads.net" in u
@@ -883,7 +989,7 @@ def crawl_threads_saopaulo(
         backend_label = "Brave" if settings.brave_search_api_key else "Serper"
         freshness = "pw" if max_age_days <= 7 else "pm"
         tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
-        for q in _THREADS_QUERIES:
+        for q in _threads_queries_for_area():
             hits = (
                 _search_brave_web(q, max_results=max_results_per_query, freshness=freshness)
                 if settings.brave_search_api_key
@@ -915,12 +1021,14 @@ def crawl_threads_saopaulo(
     now_utc = datetime.now(timezone.utc)
     today_str = now_utc.strftime("%Y-%m-%d")
     cutoff_str = (now_utc - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+    area_cities = ", ".join(SAO_PAULO_AREA_CITIES)
 
     prompts = [
         (
             "home_services",
             f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
-            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in São Paulo, Brazil looking for "
+            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in these municipalities within 50 km of São Paulo: "
+            f"{area_cities}. The original post text must mention its municipality. Find people looking for "
             f"home service professionals (eletricista, encanador, chaveiro, ar condicionado, marido de aluguel, diarista, pintor, pedreiro). "
             f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
             f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
@@ -929,7 +1037,8 @@ def crawl_threads_saopaulo(
         (
             "moving_auto_expats",
             f"Today is {today_str}. Use Google Search with `after:{cutoff_str}` specifically across `site:threads.com OR site:threads.net` "
-            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in São Paulo, Brazil looking for "
+            f"to find FRESH public customer posts (published between {cutoff_str} and {today_str}) in these municipalities within 50 km of São Paulo: "
+            f"{area_cities}. The original post text must mention its municipality. Find people looking for "
             f"frete/mudança, mecânico, veterinário, jardineiro, conserto de celular, OR English-speaking expats in São Paulo asking for service recommendations. "
             f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
             f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
@@ -962,7 +1071,11 @@ def crawl_threads_saopaulo(
                 continue
             author_url = str(item.get("author_url") or "").strip()
             text = str(item.get("text") or "").strip()
-            if not _is_threads_url(author_url) or len(text) < 15:
+            if (
+                not _is_threads_url(author_url)
+                or len(text) < 15
+                or not find_service_area_city(text)
+            ):
                 continue
             author_name = str(item.get("author_name") or "").strip() or _extract_threads_author(author_url)
             post = RawPostIn(

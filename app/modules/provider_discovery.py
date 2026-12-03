@@ -9,7 +9,13 @@ from urllib.parse import unquote, urljoin
 
 import httpx
 
-from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
+from app.config import (
+    PROFESSIONS,
+    SAO_PAULO_AREA_CITIES,
+    SAO_PAULO_NEIGHBORHOODS,
+    find_service_area_city,
+    settings,
+)
 from app.database import Database
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -161,6 +167,7 @@ def discover_providers_gemini_saopaulo(
     profession_slug: str,
     neighborhood: str = "São Paulo",
     max_results: int = 5,
+    city: str = "São Paulo",
 ) -> List[Dict[str, Any]]:
     """
     KROK 2 ze specyfikacji: automatycznie wyszukuje NOWYCH, prawdziwych usługodawców
@@ -171,10 +178,14 @@ def discover_providers_gemini_saopaulo(
         return []
 
     prof = PROFESSIONS[profession_slug]
-    bairro = neighborhood.strip() if neighborhood and neighborhood.lower() != "são paulo" else "São Paulo"
+    area_city = find_service_area_city(city) or city.strip()
+    if area_city not in SAO_PAULO_AREA_CITIES:
+        raise ValueError(f"Unsupported service-area city: {city}")
+    bairro = neighborhood.strip() if neighborhood and neighborhood.lower() != "são paulo" else ""
+    search_location = f"{bairro}, {area_city}" if bairro else area_city
     prompt = (
         f"Use Google Search to find up to {max_results} REAL local businesses or independent service providers "
-        f"for '{prof.label_pt}' ({profession_slug}) in {bairro}, São Paulo, Brazil. "
+        f"for '{prof.label_pt}' ({profession_slug}) in {search_location}, Brazil. "
         f"Look for businesses that have a public website or public business email address (e.g., contato@..., atendimento@..., comercial@...). "
         f"Do NOT invent fake emails — only include an email if it is publicly listed, or leave email empty and include their real website URL. "
         f"Return ONLY a JSON array: "
@@ -232,10 +243,13 @@ def discover_providers_gemini_saopaulo(
             continue
 
         item_bairro = str(item.get("neighborhood") or bairro or "Centro").strip()
-        lat, lng = SAO_PAULO_NEIGHBORHOODS.get(
-            item_bairro,
-            SAO_PAULO_NEIGHBORHOODS.get(bairro, SAO_PAULO_NEIGHBORHOODS["Centro"]),
-        )
+        if area_city == "São Paulo":
+            lat, lng = SAO_PAULO_NEIGHBORHOODS.get(
+                item_bairro,
+                SAO_PAULO_NEIGHBORHOODS["Centro"],
+            )
+        else:
+            lat, lng = SAO_PAULO_AREA_CITIES[area_city]
         pid_hash = hashlib.sha256(f"gemini_sp|{email}".encode("utf-8")).hexdigest()[:10]
         record = {
             "provider_id": f"prov_sp_{pid_hash}",
@@ -243,7 +257,7 @@ def discover_providers_gemini_saopaulo(
             "email": email,
             "phone": str(item.get("phone") or "")[:30],
             "service_category": profession_slug,
-            "city": "São Paulo",
+            "city": area_city,
             "neighborhood": item_bairro,
             "lat": lat,
             "lng": lng,

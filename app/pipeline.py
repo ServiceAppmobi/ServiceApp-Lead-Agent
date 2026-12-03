@@ -42,6 +42,7 @@ def run_full_cycle(
         "providers_seeded": 0,
         "providers_discovered": 0,
         "crawled_raw_posts": 0,
+        "crawl_sources": {},
         "cleaned_leads": 0,
         "approved_leads": 0,
         "rejected_leads": [],
@@ -58,19 +59,33 @@ def run_full_cycle(
     # 1. CRAWLER
     crawled_ids: List[str] = []
     if load_demo:
-        crawled_ids.extend(crawl_demo_sao_paulo_batch(db))
+        found = crawl_demo_sao_paulo_batch(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Demo"] = len(found)
     if crawl_gemini_search:
-        crawled_ids.extend(crawl_gemini_google_search_saopaulo(db))
+        found = crawl_gemini_google_search_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Gemini Google Search"] = len(found)
     if crawl_google_news_rss:
-        crawled_ids.extend(crawl_google_news_rss_saopaulo(db))
+        found = crawl_google_news_rss_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Google News RSS"] = len(found)
     if crawl_bluesky:
-        crawled_ids.extend(crawl_bluesky_saopaulo(db))
+        found = crawl_bluesky_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Bluesky"] = len(found)
     if crawl_threads:
-        crawled_ids.extend(crawl_threads_saopaulo(db))
+        found = crawl_threads_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Threads"] = len(found)
     if crawl_reddit:
-        crawled_ids.extend(crawl_public_reddit_saopaulo(db))
+        found = crawl_public_reddit_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Reddit"] = len(found)
     if crawl_free_web:
-        crawled_ids.extend(crawl_free_web_saopaulo(db))
+        found = crawl_free_web_saopaulo(db)
+        crawled_ids.extend(found)
+        summary["crawl_sources"]["Free Web"] = len(found)
     summary["crawled_raw_posts"] = len(crawled_ids)
 
     # 2. CLEANER / AI
@@ -107,7 +122,8 @@ def run_full_cycle(
             newly_found = discover_providers_gemini_saopaulo(
                 db,
                 lead["service_category"],
-                lead.get("neighborhood") or lead["city"],
+                lead.get("neighborhood") or "",
+                city=lead["city"],
             )
             summary["providers_discovered"] += len(newly_found)
             if newly_found:

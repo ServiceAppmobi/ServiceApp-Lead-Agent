@@ -11,6 +11,14 @@
 - `chaveiro` (Ślusarz 24h)
 - `marido_de_aluguel` (Złota rączka)
 
+Wyszukiwanie Gemini wykonuje dwa różne przebiegi dla każdej kategorii: po frazach intencji klienta oraz po synonimach usług i nazwach miast. Do dalszego przetwarzania przechodzą tylko świeże wpisy z dokładną datą, publicznym URL-em, lokalizacją na obsługiwanym obszarze i treścią wskazującą na realne zapotrzebowanie. Raport Actions pokazuje liczbę nowych wpisów znalezionych przez każde źródło.
+
+Wiadomości wysyłane przez `--test-email` używają bezpośrednich linków do landing page (`SERVICEAPP_DOWNLOAD_URL`), bez śledzenia kliknięć i otwarć. Zwykłe wiadomości zachowują dotychczasowy tracking.
+
+## Zasięg geograficzny
+
+Wyszukiwanie obejmuje 43 miasta, których siedziby gmin leżą w promieniu 50 km w linii prostej od centrum São Paulo: São Paulo, São Caetano do Sul, Taboão da Serra, Diadema, Guarulhos, Osasco, Santo André, São Bernardo do Campo, Carapicuíba, Mauá, Caieiras, Embu das Artes, Barueri, Mairiporã, Ferraz de Vasconcelos, Franco da Rocha, Jandira, Ribeirão Pires, Poá, Itapecerica da Serra, Cotia, Itaquaquecetuba, Itapevi, Santana de Parnaíba, Francisco Morato, Rio Grande da Serra, Suzano, Cajamar, Embu-Guaçu, Arujá, Vargem Grande Paulista, Pirapora do Bom Jesus, Campo Limpo Paulista, Várzea Paulista, Cubatão, Araçariguama, Mogi das Cruzes, São Lourenço da Serra, Nazaré Paulista, Jundiaí, Atibaia, Bom Jesus dos Perdões i Santa Isabel. Współrzędne siedzib gmin pochodzą z [publicznego zbioru danych gmin Brazylii](https://github.com/PNLBrasil/Municipios-Brasileiros).
+
 ## Szybki start (tryb bezpieczny `DRY_RUN=true`)
 
 ```bash

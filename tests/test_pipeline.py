@@ -21,6 +21,7 @@ def test_full_sao_paulo_5_professions_pipeline() -> None:
 
     assert result["providers_seeded"] == 15
     assert result["crawled_raw_posts"] == 9
+    assert result["crawl_sources"] == {"Demo": 9}
     assert result["cleaned_leads"] == 9
 
     # Z 9 wpisów: 6 poprawnych (5 zawodów + expat EN), 3 odrzucone (duplikat, spam, R$ 40)
@@ -46,6 +47,42 @@ def test_full_sao_paulo_5_professions_pipeline() -> None:
         assert "Descadastrar" in e["html_body"] or "descadastrar" in e["html_body"]
         assert "BAIXAR SERVICEAPP" in e["html_body"]
         assert "COMPRAR DADOS DE CONTATO" in e["html_body"]
+
+
+def test_test_email_download_link_skips_click_tracking(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules.sender import render_email_step
+
+    monkeypatch.setattr(settings, "public_base_url", "https://leads.serviceapp.mobi")
+    monkeypatch.setattr(settings, "stripe_secret_key", "")
+    lead = {
+        "lead_id": "lead_sp_test1",
+        "service_category": "encanador",
+        "service_detail": "Vazamento em Pinheiros",
+        "city": "São Paulo",
+        "neighborhood": "Pinheiros",
+        "urgency": "urgente",
+        "language": "pt",
+        "estimated_value_brl": 350,
+    }
+    provider = {
+        "provider_id": "prov_test_owner",
+        "name": "Teste ServiceApp",
+        "email": "teste@example.com",
+    }
+
+    _, _, html_body = render_email_step(
+        email_id="eml_test_gh",
+        step=1,
+        lead=lead,
+        provider=provider,
+        distance_km=1.8,
+        weekly_count=5,
+        track_links=False,
+    )
+
+    assert "https://leads.serviceapp.mobi/track/click/eml_test_gh" not in html_body
+    assert "https://mobile.serviceapp.mobi/?ref=lead_sp_test1&pid=prov_test_owner" in html_body
 
 
 def test_english_expat_language_priority() -> None:
@@ -253,6 +290,32 @@ def test_markdown_report_contains_sent_and_sold_counts() -> None:
     assert first_lead["lead_id"] in md
 
 
+def test_daily_report_lists_new_posts_by_source(monkeypatch) -> None:
+    from app.modules.reporting import send_daily_email_report
+
+    sent = {}
+
+    def fake_dispatch(to_email, subject, html):
+        sent["to"] = to_email
+        sent["subject"] = subject
+        sent["html"] = html
+        return "dry_run"
+
+    monkeypatch.setattr("app.modules.reporting._dispatch_email", fake_dispatch)
+    result = send_daily_email_report(
+        _make_temp_db(),
+        "reports@example.com",
+        crawl_sources={"Gemini Google Search": 3, "Reddit": 0},
+    )
+
+    assert result["delivery_mode"] == "dry_run"
+    assert "New Posts by Source (this run)" in sent["html"]
+    assert "Gemini Google Search" in sent["html"]
+    assert ">3</td>" in sent["html"]
+    assert "Reddit" in sent["html"]
+    assert ">0</td>" in sent["html"]
+
+
 def test_freshness_filter_rejects_old_posts() -> None:
     from datetime import datetime, timedelta, timezone
     from app.modules.crawler import is_recent_post_date
@@ -268,6 +331,136 @@ def test_freshness_filter_rejects_old_posts() -> None:
     assert is_recent_post_date(ninety_days_ago, max_age_days=30) is False
     assert is_recent_post_date("2022-05-10", max_age_days=30) is False
     assert is_recent_post_date(None, max_age_days=30) is False
+
+
+def test_service_area_includes_all_municipal_seats_within_50_km() -> None:
+    from datetime import datetime, timezone
+
+    from app.config import (
+        SAO_PAULO_AREA_CITIES,
+        SAO_PAULO_CENTER,
+        SAO_PAULO_SEARCH_RADIUS_KM,
+        find_service_area_city,
+    )
+    from app.modules.matcher import haversine_km
+    from app.modules.cleaner import _clean_with_heuristic, _resolve_coordinates
+    from app.modules.aws_sync import normalize_aws_provider
+    from app.modules.crawler import _expanded_bluesky_queries
+
+    assert len(SAO_PAULO_AREA_CITIES) == 43
+    assert all(
+        haversine_km(*SAO_PAULO_CENTER, *coordinates) <= SAO_PAULO_SEARCH_RADIUS_KM
+        for coordinates in SAO_PAULO_AREA_CITIES.values()
+    )
+    assert find_service_area_city("Procuro encanador em Guarulhos") == "Guarulhos"
+    assert find_service_area_city("Preciso de eletricista em Embu-Guaçu") == "Embu-Guaçu"
+    assert find_service_area_city("Procuro encanador em Embu") == "Embu das Artes"
+
+    lead = _clean_with_heuristic("Procuro encanador urgente em Guarulhos, para vazamento")
+    assert lead.city == "Guarulhos"
+    assert lead.has_location
+    assert _resolve_coordinates("", lead.city) == SAO_PAULO_AREA_CITIES["Guarulhos"]
+    assert not _clean_with_heuristic("Procuro encanador urgente para vazamento").has_location
+    provider = normalize_aws_provider(
+        {
+            "EmailAddress1": "provider@example.com",
+            "Category": "Encanador",
+            "Address1_City": "Guarulhos",
+        }
+    )
+    assert provider["city"] == "Guarulhos"
+    assert (provider["lat"], provider["lng"]) == SAO_PAULO_AREA_CITIES["Guarulhos"]
+
+    city_batches = [
+        {
+            query.removeprefix("alguém indica ")
+            for query, _ in _expanded_bluesky_queries(
+                datetime(2026, 12, 3, hour, tzinfo=timezone.utc)
+            )
+            if query.startswith("alguém indica ")
+            and query.removeprefix("alguém indica ") in SAO_PAULO_AREA_CITIES
+            and query.removeprefix("alguém indica ") != "São Paulo"
+        }
+        for hour in (12, 15, 18)
+    ]
+    assert all(len(batch) == 14 for batch in city_batches)
+    assert set.union(*city_batches) == set(SAO_PAULO_AREA_CITIES) - {"São Paulo"}
+
+
+def test_gemini_search_expands_queries_and_keeps_only_verified_requests(monkeypatch) -> None:
+    import json
+    import sys
+    from datetime import datetime, timezone
+    from types import ModuleType, SimpleNamespace
+
+    from app.config import PROFESSIONS, settings
+    from app.modules.crawler import (
+        _build_gemini_sp_search_prompts,
+        _is_valid_http_url,
+        crawl_gemini_google_search_saopaulo,
+    )
+
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    prompts = _build_gemini_sp_search_prompts(
+        "encanador",
+        PROFESSIONS["encanador"],
+        today,
+        today,
+        30,
+        8,
+    )
+    assert len(prompts) == 2
+    assert prompts[0] != prompts[1]
+    assert "alguém indica" in prompts[0]
+    assert "Guarulhos" in prompts[1]
+    assert _is_valid_http_url("https://reddit.com/r/saopaulo/comments/example")
+    assert not _is_valid_http_url("javascript:alert(1)")
+
+    valid_request = {
+        "source": "Reddit r/saopaulo",
+        "post_date": today,
+        "city": "São Paulo",
+        "text": "Procuro encanador urgente em Pinheiros, São Paulo, para vazamento na pia",
+        "author_name": "Cliente SP",
+        "author_url": "https://reddit.com/r/saopaulo/comments/example",
+        "language": "pt",
+    }
+    bad_url = {**valid_request, "author_url": ""}
+    not_a_request = {
+        **valid_request,
+        "text": "Encanador recomendado em Pinheiros, São Paulo",
+        "author_url": "https://reddit.com/r/saopaulo/comments/recommendation",
+    }
+    stale_request = {
+        **valid_request,
+        "post_date": "2020-01-01",
+        "author_url": "https://reddit.com/r/saopaulo/comments/stale",
+    }
+    prompt_calls = []
+
+    class FakeInteractions:
+        def create(self, **kwargs):
+            prompt = kwargs["input"]
+            prompt_calls.append(prompt)
+            items = []
+            if "encanador" in prompt:
+                items = [valid_request, bad_url, not_a_request, stale_request]
+            return SimpleNamespace(output_text=json.dumps(items))
+
+    fake_google = ModuleType("google")
+    fake_google.genai = SimpleNamespace(
+        Client=lambda **kwargs: SimpleNamespace(interactions=FakeInteractions())
+    )
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setattr(settings, "gemini_api_key", "test-key")
+
+    db = _make_temp_db()
+    inserted = crawl_gemini_google_search_saopaulo(db)
+
+    assert len(prompt_calls) == len(PROFESSIONS) * 2
+    assert len(inserted) == 1
+    stored = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
+    assert stored["author_url"] == valid_request["author_url"]
 
 
 def test_whatsapp_twilio_webhook_and_group_export() -> None:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from app.config import PROFESSIONS, settings
 from app.database import Database
@@ -55,6 +55,16 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
         """
     )
 
+    by_city = db.fetch_all(
+        """
+        SELECT city, COUNT(*) as leads_count
+        FROM leads
+        WHERE status IN ('ready_to_send', 'sent', 'sold')
+        GROUP BY city
+        ORDER BY leads_count DESC, city
+        """
+    )
+
     ab_rows = db.fetch_all(
         """
         SELECT
@@ -91,6 +101,7 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
         "emails": emails_stats,
         "revenue_brl": revenue_brl,
         "by_profession": by_profession,
+        "by_city": by_city,
         "ab_test": ab_rows,
         "sold_leads": sold_leads,
     }
@@ -102,15 +113,15 @@ def render_markdown_report(db: Database) -> str:
     l = m["leads"]
 
     lines = [
-        f"## 📊 ServiceApp Lead Agent Report — São Paulo ({m['mode']})",
+        f"## 📊 ServiceApp Lead Agent Report — São Paulo + 50 km ({m['mode']})",
         f"_Generated: {m['generated_at_utc']}_",
         "",
         "### Overview",
         "| Metric | Value |",
         "|---|---:|",
         f"| Raw posts scanned (`raw_posts`) | **{m['raw_total']}** |",
-        f"| Approved leads (12 Brazil clusters) | **{l['approved']}** (rejected: {l['rejected']}) |",
-        f"| Providers in SP database | **{m['providers_total']}** |",
+        f"| Approved leads (12 Brazil clusters, 50 km area) | **{l['approved']}** (rejected: {l['rejected']}) |",
+        f"| Providers in database | **{m['providers_total']}** |",
         f"| **Offers sent (total emails)** | **{e['total_sent']}** (Email 1: {e['step1']}, Email 2: {e['step2']}, Email 3: {e['step3']}) |",
         f"| Email opens | **{e['opened']}** |",
         f"| **BUY (Stripe)** clicks | **{e['clicked_buy']}** |",
@@ -119,7 +130,7 @@ def render_markdown_report(db: Database) -> str:
         f"| Estimated lead revenue | **R$ {m['revenue_brl']:.2f}** |",
         f"| Unsubscribes (LGPD) | {e['unsubscribed']} |",
         "",
-        "### Results by Service Category (São Paulo)",
+        "### Results by Service Category (São Paulo + 50 km)",
         "| Category | Leads | Offers Sent | Paid (Unlocked) |",
         "|---|---:|---:|---:|",
     ]
@@ -133,6 +144,18 @@ def render_markdown_report(db: Database) -> str:
             )
     else:
         lines.append("| _No approved leads yet_ | 0 | 0 | 0 |")
+
+    if m["by_city"]:
+        lines.extend(
+            [
+                "",
+                "### Approved Leads by City",
+                "| City | Leads |",
+                "|---|---:|",
+            ]
+        )
+        for row in m["by_city"]:
+            lines.append(f"| {row['city']} | {row['leads_count']} |")
 
     if m["ab_test"]:
         lines.extend(
@@ -184,7 +207,11 @@ def _truncate_words(text: str, max_len: int = 110) -> str:
     return cut.rstrip(".,;:-") + "..."
 
 
-def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
+def send_daily_email_report(
+    db: Database,
+    to_email: str,
+    crawl_sources: Optional[Dict[str, int]] = None,
+) -> Dict[str, Any]:
     m = collect_report_metrics(db)
     e = m["emails"]
     l = m["leads"]
@@ -223,6 +250,33 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
           {rows_html}
         </table>"""
 
+    crawl_sources_html = ""
+    if crawl_sources:
+        source_rows = "".join(
+            f"<tr><td style=\"padding:6px 4px;\">{source}</td>"
+            f"<td align=\"right\" style=\"padding:6px 4px;\">{count}</td></tr>"
+            for source, count in crawl_sources.items()
+        )
+        crawl_sources_html = f"""
+        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">New Posts by Source (this run)</h3>
+        <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
+          <tr style="border-bottom:1px solid #EDF2F8;"><th align="left">Source</th><th align="right">New posts</th></tr>
+          {source_rows}
+        </table>"""
+
+    leads_by_city_html = ""
+    if m["by_city"]:
+        city_rows = "".join(
+            f"<tr><td style=\"padding:6px 4px;\">{row['city']}</td>"
+            f"<td align=\"right\" style=\"padding:6px 4px;\">{row['leads_count']}</td></tr>"
+            for row in m["by_city"]
+        )
+        leads_by_city_html = f"""
+        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Approved Leads by City</h3>
+        <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
+          {city_rows}
+        </table>"""
+
     subject = (
         f"[SP Daily Report] Leads: {l['approved']} | Offers Sent: {e['total_sent']} | "
         f"Paid: {l['sold']}"
@@ -232,12 +286,12 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5FA;padding:20px;color:#0F1B2D;">
   <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;padding:24px;border:1px solid #DCE8F7;">
     <div style="margin-bottom:14px;">{_brand_logo_html(size=18)}</div>
-    <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent (São Paulo)</h2>
+    <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent (São Paulo + 50 km)</h2>
     <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Mode: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found (Total)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Approved Leads (rejected: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Providers in São Paulo DB</td><td align="right"><strong>{m['providers_total']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Providers in database</td><td align="right"><strong>{m['providers_total']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Offers Sent (Total Emails)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Email Opens</td><td align="right"><strong>{e['opened']}</strong></td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>BUY (Stripe) Clicks</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>
@@ -245,6 +299,8 @@ def send_daily_email_report(db: Database, to_email: str) -> Dict[str, Any]:
       <tr style="background:#EAF3FF;"><td><strong>Paid Leads (Unlocked Client Contact)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
     </table>
     {leads_list_html}
+    {leads_by_city_html}
+    {crawl_sources_html}
     <p style="margin:18px 0 0;font-size:12px;color:#6B7A90;">Full breakdown by service category &amp; A/B subject test is available in the <strong>Actions</strong> tab on GitHub.</p>
   </div>
 </body>

@@ -144,6 +144,7 @@ def render_email_step(
     provider: Dict[str, Any],
     distance_km: float,
     weekly_count: int = 3,
+    track_links: bool = True,
 ) -> Tuple[str, str, str]:
     """
     Zwraca (subject_version, subject, html_body) w języku portugalskim (PT-BR) dla São Paulo,
@@ -176,7 +177,7 @@ def render_email_step(
             stripe_url = None
 
     app_url = settings.serviceapp_download_url.rstrip("/") + "/"
-    if is_public_backend:
+    if is_public_backend and track_links:
         buy_url = stripe_url or f"{settings.public_base_url}/track/click/{email_id}?target=buy"
         download_url = f"{settings.public_base_url}/track/click/{email_id}?target=download"
         unsub_url = f"{settings.public_base_url}/unsubscribe/{provider['provider_id']}"

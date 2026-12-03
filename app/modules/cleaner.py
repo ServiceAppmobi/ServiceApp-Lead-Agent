@@ -5,11 +5,17 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.config import PROFESSIONS, SAO_PAULO_NEIGHBORHOODS, settings
+from app.config import (
+    PROFESSIONS,
+    SAO_PAULO_AREA_CITIES,
+    SAO_PAULO_NEIGHBORHOODS,
+    find_service_area_city,
+    settings,
+)
 from app.database import Database, utc_now_iso
 from app.models import CleanedLeadSchema
 
-CLEANER_SYSTEM_PROMPT = """Você é um agente de IA da ServiceApp que transforma postagens de redes sociais/classificados ("Procuro / Preciso / Alguém indica / Looking for") em pedidos de serviço estruturados em JSON para São Paulo, Brasil.
+CLEANER_SYSTEM_PROMPT = f"""Você é um agente de IA da ServiceApp que transforma postagens de redes sociais/classificados ("Procuro / Preciso / Alguém indica / Looking for") em pedidos de serviço estruturados em JSON para São Paulo e cidades próximas, Brasil.
 
 Regras rigorosas:
 1. Retorne APENAS JSON válido seguindo exatamente o schema.
@@ -18,16 +24,17 @@ Regras rigorosas:
 4. Estime estimated_value_brl em Reais (BRL) de forma realista para São Paulo. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
 5. Extraia o bairro de São Paulo em neighborhood se estiver no texto (ex: Pinheiros, Moema, Itaim Bibi, Jardins, Vila Mariana, Vila Madalena, Paulista, Tatuapé, Santana, Mooca, etc.).
 6. Trate abreviações como "SP", "cidade de SP", "Sampa", "Zona Sul/Norte/Leste/Oeste" como city="São Paulo" e has_location=true. Posts de empresas alugando/anunciando equipamentos ou reclamações genéricas (ex: "conta de luz") devem ter is_buy_intent=false.
+7. Se o texto citar um destes municípios, use exatamente o nome correspondente em `city` e marque `has_location=true`: {", ".join(SAO_PAULO_AREA_CITIES)}.
 """
 
 
-def _resolve_coordinates(neighborhood: str) -> Tuple[float, float]:
-    if neighborhood:
+def _resolve_coordinates(neighborhood: str, city: str = "São Paulo") -> Tuple[float, float]:
+    if city == "São Paulo" and neighborhood:
         low = neighborhood.lower()
         for name, coords in SAO_PAULO_NEIGHBORHOODS.items():
             if name.lower() in low or low in name.lower():
                 return coords
-    return SAO_PAULO_NEIGHBORHOODS["Centro"]
+    return SAO_PAULO_AREA_CITIES.get(city, SAO_PAULO_NEIGHBORHOODS["Centro"])
 
 
 def _clean_with_gemini(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Optional[str]]:
@@ -158,15 +165,17 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
     ) or bool(re.search(r"\bsp\b", low))
 
     neighborhood = ""
-    for name in SAO_PAULO_NEIGHBORHOODS:
-        if name.lower() == "centro" and not has_explicit_sp:
-            continue
-        if name.lower() in low:
-            neighborhood = name
-            break
+    service_area_city = find_service_area_city(raw_text)
+    if service_area_city in ("", "São Paulo"):
+        for name in SAO_PAULO_NEIGHBORHOODS:
+            if name.lower() == "centro" and not has_explicit_sp:
+                continue
+            if name.lower() in low:
+                neighborhood = name
+                break
 
-    has_sp = has_explicit_sp or bool(neighborhood)
-    city = "São Paulo" if has_sp else ""
+    has_sp = bool(service_area_city) or has_explicit_sp or bool(neighborhood)
+    city = service_area_city or ("São Paulo" if has_sp else "")
 
     # 4. Wykrycie pilności
     if any(w in low for w in ("urgente", "urgently", "hoje", "24h", "agora", "pilnie")):
@@ -240,7 +249,18 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
             cleaned = _clean_with_heuristic(post["text"], post.get("language", "pt"))
             engine = "heuristic_fallback"
 
-        lat, lng = _resolve_coordinates(cleaned.neighborhood)
+        detected_city = find_service_area_city(post["text"])
+        if detected_city:
+            cleaned.city = detected_city
+            cleaned.has_location = True
+        else:
+            model_city = find_service_area_city(cleaned.city)
+            if model_city:
+                cleaned.city = model_city
+            else:
+                cleaned.has_location = False
+
+        lat, lng = _resolve_coordinates(cleaned.neighborhood, cleaned.city)
         lead_id = f"lead_{uuid.uuid4().hex[:8]}"
 
         db.execute(

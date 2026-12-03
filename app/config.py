@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
@@ -287,6 +289,77 @@ SAO_PAULO_NEIGHBORHOODS: Dict[str, Tuple[float, float]] = {
     "Mooca": (-23.5542, -46.5973),
     "Centro": (-23.5505, -46.6333),
 }
+
+# Municipal seats within 50 km of central São Paulo, using straight-line distance.
+# Coordinates are from the PNLBrasil/Municipios-Brasileiros municipal dataset.
+SAO_PAULO_CENTER = (-23.5505, -46.6333)
+SAO_PAULO_SEARCH_RADIUS_KM = 50.0
+SAO_PAULO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
+    "São Paulo": (-23.53290, -46.63950),
+    "São Caetano do Sul": (-23.62290, -46.55480),
+    "Taboão da Serra": (-23.60190, -46.75260),
+    "Diadema": (-23.68130, -46.62050),
+    "Guarulhos": (-23.45380, -46.53330),
+    "Osasco": (-23.53240, -46.79160),
+    "Santo André": (-23.67370, -46.54320),
+    "São Bernardo do Campo": (-23.69140, -46.56460),
+    "Carapicuíba": (-23.52350, -46.84070),
+    "Mauá": (-23.66770, -46.46130),
+    "Caieiras": (-23.36070, -46.73970),
+    "Embu das Artes": (-23.64370, -46.85790),
+    "Barueri": (-23.50570, -46.87900),
+    "Mairiporã": (-23.31710, -46.58970),
+    "Ferraz de Vasconcelos": (-23.54106, -46.37097),
+    "Franco da Rocha": (-23.32290, -46.72900),
+    "Jandira": (-23.52750, -46.90230),
+    "Ribeirão Pires": (-23.70670, -46.40580),
+    "Poá": (-23.53330, -46.34730),
+    "Itapecerica da Serra": (-23.71610, -46.85720),
+    "Cotia": (-23.60220, -46.91900),
+    "Itaquaquecetuba": (-23.48350, -46.34570),
+    "Itapevi": (-23.54880, -46.93270),
+    "Santana de Parnaíba": (-23.44389, -46.91778),
+    "Francisco Morato": (-23.27920, -46.74480),
+    "Rio Grande da Serra": (-23.74370, -46.39710),
+    "Suzano": (-23.54480, -46.31120),
+    "Cajamar": (-23.35500, -46.87810),
+    "Embu-Guaçu": (-23.82970, -46.81360),
+    "Arujá": (-23.39650, -46.32000),
+    "Vargem Grande Paulista": (-23.59930, -47.02200),
+    "Pirapora do Bom Jesus": (-23.39650, -46.99910),
+    "Campo Limpo Paulista": (-23.20780, -46.78890),
+    "Várzea Paulista": (-23.21360, -46.82340),
+    "Cubatão": (-23.89110, -46.42400),
+    "Araçariguama": (-23.43660, -47.06080),
+    "Mogi das Cruzes": (-23.52080, -46.18540),
+    "São Lourenço da Serra": (-23.84910, -46.94320),
+    "Nazaré Paulista": (-23.17470, -46.39830),
+    "Jundiaí": (-23.18520, -46.89740),
+    "Atibaia": (-23.11710, -46.55630),
+    "Bom Jesus dos Perdões": (-23.13560, -46.46750),
+    "Santa Isabel": (-23.31720, -46.22370),
+}
+
+
+def _normalize_place_name(value: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", value.casefold())
+    ascii_name = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return re.sub(r"\s+", " ", ascii_name).strip()
+
+
+def find_service_area_city(text: str) -> str:
+    normalized_text = _normalize_place_name(text or "")
+    aliases = {"Embu": "Embu das Artes"}
+    city_names = sorted(
+        [*SAO_PAULO_AREA_CITIES, *aliases],
+        key=lambda name: (name == "São Paulo", -len(name)),
+    )
+    for name in city_names:
+        normalized_name = _normalize_place_name(name)
+        if re.search(rf"(?<![\w-]){re.escape(normalized_name)}(?![\w-])", normalized_text):
+            return aliases.get(name, name)
+    return ""
+
 
 INTENT_KEYWORDS: Dict[str, List[str]] = {
     "pt": [

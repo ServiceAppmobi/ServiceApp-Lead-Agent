@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
-from app.config import PROFESSIONS, settings
+from app.config import PROFESSIONS, find_service_area_city, settings
 from app.database import Database
 
 
@@ -31,6 +31,9 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
 
     if lead.get("service_category") not in PROFESSIONS:
         return False, f"unsupported_category:{lead.get('service_category')}"
+
+    if not find_service_area_city(str(lead.get("city") or "")):
+        return False, f"unsupported_city:{lead.get('city')}"
 
     if not lead.get("has_location"):
         return False, "missing_location"

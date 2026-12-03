@@ -62,6 +62,7 @@ def main() -> None:
             provider=sample_provider,
             distance_km=1.8,
             weekly_count=5,
+            track_links=False,
         )
         delivery = _dispatch_email(clean_email, f"[TESTE] {subject}", html_body)
         print(
@@ -120,12 +121,21 @@ def main() -> None:
         report["aws_leads_synced"] = synced_count
 
     md_report = render_markdown_report(db)
+    crawl_sources = report.get("cycle", {}).get("crawl_sources", {})
+    if crawl_sources:
+        md_report += "\n### New raw posts by source\n\n| Source | New posts |\n|---|---:|\n"
+        for source, count in crawl_sources.items():
+            md_report += f"| {source} | {count} |\n"
     write_github_step_summary(md_report)
 
     if args.report_email.strip():
         m_email = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", args.report_email)
         if m_email:
-            report["daily_report_email"] = send_daily_email_report(db, m_email.group(0).lower())
+            report["daily_report_email"] = send_daily_email_report(
+                db,
+                m_email.group(0).lower(),
+                crawl_sources=report.get("cycle", {}).get("crawl_sources", {}),
+            )
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
