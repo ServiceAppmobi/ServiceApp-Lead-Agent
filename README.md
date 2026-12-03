@@ -15,6 +15,8 @@ Wyszukiwanie Gemini wykonuje dwa różne przebiegi dla każdej kategorii: po fra
 
 Wiadomości wysyłane przez `--test-email` używają bezpośrednich linków do landing page (`SERVICEAPP_DOWNLOAD_URL`), bez śledzenia kliknięć i otwarć. Zwykłe wiadomości zachowują dotychczasowy tracking.
 
+Opcja ręcznego uruchomienia Actions `diagnostic_only` sprawdza dostępność źródeł, metadane wyszukiwania Gemini oraz różnicę między restrykcyjnym i diagnostycznym zapytaniem. Nie zapisuje leadów, nie wysyła wiadomości i nie synchronizuje danych. Lokalnie: `python run_search_diagnostics.py`.
+
 ## Zasięg geograficzny
 
 Wyszukiwanie obejmuje 43 miasta, których siedziby gmin leżą w promieniu 50 km w linii prostej od centrum São Paulo: São Paulo, São Caetano do Sul, Taboão da Serra, Diadema, Guarulhos, Osasco, Santo André, São Bernardo do Campo, Carapicuíba, Mauá, Caieiras, Embu das Artes, Barueri, Mairiporã, Ferraz de Vasconcelos, Franco da Rocha, Jandira, Ribeirão Pires, Poá, Itapecerica da Serra, Cotia, Itaquaquecetuba, Itapevi, Santana de Parnaíba, Francisco Morato, Rio Grande da Serra, Suzano, Cajamar, Embu-Guaçu, Arujá, Vargem Grande Paulista, Pirapora do Bom Jesus, Campo Limpo Paulista, Várzea Paulista, Cubatão, Araçariguama, Mogi das Cruzes, São Lourenço da Serra, Nazaré Paulista, Jundiaí, Atibaia, Bom Jesus dos Perdões i Santa Isabel. Współrzędne siedzib gmin pochodzą z [publicznego zbioru danych gmin Brazylii](https://github.com/PNLBrasil/Municipios-Brasileiros).

@@ -8,6 +8,11 @@ on:
     - cron: "0 12,15,18,21 * * *"
   workflow_dispatch:
     inputs:
+      diagnostic_only:
+        description: "Diagnostyka źródeł i Gemini bez zapisu leadów, wysyłki i synchronizacji"
+        type: boolean
+        required: false
+        default: false
       test_email:
         description: "Opcjonalnie: wpisz swój e-mail, aby wysłać 1 próbnego maila przez Resend"
         required: false
@@ -32,6 +37,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Restore & persist SQLite state across 24/7 runs
+        if: ${{ inputs.diagnostic_only != true }}
         uses: actions/cache@v4
         with:
           path: serviceapp_leads.db
@@ -39,7 +45,19 @@ jobs:
           restore-keys: |
             lead-agent-db-v2-
 
+      - name: Diagnose search sources (read-only)
+        if: ${{ inputs.diagnostic_only == true }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
+          REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
+          BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
+          SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
+          AWS_PROVIDERS_API_URL: ${{ secrets.AWS_PROVIDERS_API_URL }}
+        run: python run_search_diagnostics.py
+
       - name: Run 5-module São Paulo pipeline + followups
+        if: ${{ inputs.diagnostic_only != true }}
         env:
           DRY_RUN: ${{ secrets.DRY_RUN || 'true' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

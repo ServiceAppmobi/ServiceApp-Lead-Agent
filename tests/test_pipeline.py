@@ -463,6 +463,44 @@ def test_gemini_search_expands_queries_and_keeps_only_verified_requests(monkeypa
     assert stored["author_url"] == valid_request["author_url"]
 
 
+def test_search_diagnostics_distinguishes_empty_output_from_empty_results() -> None:
+    from types import SimpleNamespace
+    from run_search_diagnostics import summarize_interaction
+
+    def interaction(text):
+        return SimpleNamespace(
+            output_text=text,
+            model_dump=lambda **kwargs: {
+                "status": "completed",
+                "steps": [{
+                    "type": "google_search_call",
+                    "queries": ["encanador Guarulhos"],
+                }],
+            },
+        )
+
+    empty_output = summarize_interaction(interaction(""))
+    empty_results = summarize_interaction(interaction("[]"))
+    assert empty_output["json_items"] is None
+    assert empty_results["json_items"] == 0
+    assert empty_results["step_types"] == {"google_search_call": 1}
+    assert empty_results["search_queries"] == ["encanador Guarulhos"]
+
+
+def test_search_diagnostics_reports_http_block_instead_of_no_results(monkeypatch) -> None:
+    import httpx
+    from run_search_diagnostics import probe_http
+
+    monkeypatch.setattr(
+        "run_search_diagnostics.httpx.get",
+        lambda *args, **kwargs: httpx.Response(403, text="Forbidden"),
+    )
+    blocked = probe_http("https://api.bsky.app/xrpc/app.bsky.feed.searchPosts")
+    assert blocked["status_code"] == 403
+    assert blocked["error_preview"] == "Forbidden"
+    assert "returned_items" not in blocked
+
+
 def test_whatsapp_twilio_webhook_and_group_export() -> None:
     from fastapi.testclient import TestClient
     import app.main as main_mod
