@@ -605,6 +605,88 @@ def test_source_duplicates_and_http_errors_are_reported(monkeypatch) -> None:
     assert blocked.errors == ["Bluesky: HTTP 403"]
 
 
+def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from app.config import PROFESSIONS, settings
+    from app.modules.crawler import CrawlStats, crawl_public_web_requests
+
+    previous_brave = settings.brave_search_api_key
+    previous_serper = settings.serper_api_key
+    settings.brave_search_api_key = ""
+    settings.serper_api_key = "test-serper-key"
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    calls = []
+
+    def fake_post(url, **kwargs):
+        query = kwargs["json"]["q"]
+        calls.append(query)
+        if '"encanador"' in query:
+            results = [
+                {
+                    "title": "Preciso de encanador urgente em Guarulhos",
+                    "snippet": "Quem indica profissional para vazamento na pia?",
+                    "link": "https://www.reddit.com/r/saopaulo/comments/public/encanador/",
+                    "date": today,
+                },
+                {
+                    "title": "Procuro encanador em Guarulhos",
+                    "snippet": "Preciso consertar vazamento",
+                    "link": "https://www.reddit.com/r/saopaulo/comments/old/encanador/",
+                    "date": "2 days ago",
+                },
+                {
+                    "title": "Encanador em Guarulhos - solicite orçamento",
+                    "snippet": "Atendemos hoje",
+                    "link": "https://www.reddit.com/r/saopaulo/comments/ad/encanador/",
+                    "date": today,
+                },
+            ]
+        else:
+            results = []
+        return SimpleNamespace(
+            status_code=200,
+            json=lambda: {"organic": results},
+        )
+
+    monkeypatch.setattr("app.modules.crawler.httpx.post", fake_post)
+    try:
+        db = _make_temp_db()
+        stats = CrawlStats()
+        inserted = crawl_public_web_requests(db, stats=stats)
+        assert len(calls) == len(PROFESSIONS)
+        assert len(inserted) == 1
+        assert stats.rejections["stale_or_undated"] == 1
+        assert stats.rejections["provider_ad_or_chatter"] == 1
+        raw = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
+        assert raw["post_date"] == today
+        assert raw["location_city"] == "Guarulhos"
+        assert raw["source"].startswith("Public web Serper encanador")
+    finally:
+        settings.brave_search_api_key = previous_brave
+        settings.serper_api_key = previous_serper
+
+
+def test_public_web_search_fails_explicitly_without_api_key(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules.crawler import CrawlStats, crawl_public_web_requests
+
+    previous_brave = settings.brave_search_api_key
+    previous_serper = settings.serper_api_key
+    settings.brave_search_api_key = ""
+    settings.serper_api_key = ""
+    try:
+        stats = CrawlStats()
+        assert crawl_public_web_requests(_make_temp_db(), stats=stats) == []
+        assert stats.requests == 0
+        assert stats.errors == [
+            "Public web search: configure BRAVE_SEARCH_API_KEY or SERPER_API_KEY"
+        ]
+    finally:
+        settings.brave_search_api_key = previous_brave
+        settings.serper_api_key = previous_serper
+
+
 def test_gemini_reports_missing_grounding_instead_of_empty_search_results() -> None:
     from types import SimpleNamespace
     import pytest

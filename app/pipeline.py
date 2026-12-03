@@ -15,6 +15,7 @@ from app.modules.crawler import (
     crawl_gemini_google_search_saopaulo,
     crawl_google_news_rss_saopaulo,
     crawl_public_reddit_saopaulo,
+    crawl_public_web_requests,
     crawl_threads_saopaulo,
     seed_sao_paulo_providers,
 )
@@ -34,6 +35,7 @@ def run_full_cycle(
     crawl_google_news_rss: bool = False,
     crawl_bluesky: bool = False,
     crawl_threads: bool = False,
+    crawl_public_web: bool = False,
     ensure_seed_providers: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -74,6 +76,7 @@ def run_full_cycle(
         (crawl_bluesky, "Bluesky", crawl_bluesky_saopaulo),
         (crawl_threads, "Threads", crawl_threads_saopaulo),
         (crawl_reddit, "Reddit", crawl_public_reddit_saopaulo),
+        (crawl_public_web, "Public web search", crawl_public_web_requests),
         (crawl_free_web, "Free Web", crawl_free_web_saopaulo),
     ):
         if not enabled:

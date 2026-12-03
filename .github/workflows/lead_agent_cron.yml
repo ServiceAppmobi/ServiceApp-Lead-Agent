@@ -13,6 +13,11 @@ on:
         type: boolean
         required: false
         default: false
+      public_web_search:
+        description: "Uruchom opcjonalny crawler Brave/Serper (wymaga skonfigurowanego klucza API)"
+        type: boolean
+        required: false
+        default: false
       test_email:
         description: "Opcjonalnie: wpisz swój e-mail, aby wysłać 1 próbnego maila przez Resend"
         required: false
@@ -86,15 +91,20 @@ jobs:
           REPORT_EMAIL: ${{ secrets.REPORT_EMAIL || 'pawel.karolak@serviceapp.mobi' }}
           SEND_REPORT_NOW: ${{ inputs.send_report }}
           TEST_EMAIL: ${{ inputs.test_email }}
+          PUBLIC_WEB_SEARCH: ${{ inputs.public_web_search }}
         run: |
+          EXTRA_ARGS=()
+          if [ "$PUBLIC_WEB_SEARCH" = "true" ]; then
+            EXTRA_ARGS+=(--public-web-search)
+          fi
           if [ -n "$TEST_EMAIL" ]; then
             python run_agent.py --test-email "$TEST_EMAIL"
           fi
           if [ -z "$TEST_EMAIL" ] || [ "$SEND_REPORT_NOW" = "true" ]; then
             HOUR_UTC=$(date -u +%H)
             if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "21" ]; then
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups --report-email "$REPORT_EMAIL"
+              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups --report-email "$REPORT_EMAIL" "${EXTRA_ARGS[@]}"
             else
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups
+              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups "${EXTRA_ARGS[@]}"
             fi
           fi

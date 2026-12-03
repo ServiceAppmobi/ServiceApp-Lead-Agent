@@ -30,6 +30,11 @@ def main() -> None:
     parser.add_argument("--threads", action="store_true", help="Przeszukaj publiczne posty Threads (threads.com/threads.net) dla São Paulo")
     parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
     parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
+    parser.add_argument(
+        "--public-web-search",
+        action="store_true",
+        help="Przeszukaj publiczny web przez Serper lub Brave Search API",
+    )
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
     parser.add_argument("--followups", action="store_true", help="Wyślij zaległe Mail 2 (+24h) i Mail 3 (+72h)")
     parser.add_argument("--test-email", default="", help="Wyślij 1 próbnego maila na podany adres i zakończ")
@@ -94,6 +99,7 @@ def main() -> None:
         crawl_bluesky=args.bluesky,
         crawl_threads=args.threads,
         crawl_reddit=args.reddit,
+        crawl_public_web=args.public_web_search,
         crawl_free_web=args.free_web,
     )
 

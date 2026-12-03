@@ -282,7 +282,7 @@ def _search_brave_web(
                     "title": str(item.get("title") or "").strip(),
                     "snippet": str(item.get("description") or "").strip(),
                     "url": str(item.get("url") or "").strip(),
-                    "post_date": str(item.get("age") or "").strip(),
+                    "post_date": str(item.get("page_age") or item.get("age") or "").strip(),
                 }
             )
         return hits
@@ -335,6 +335,86 @@ def _search_serper_web(
     except (httpx.HTTPError, ValueError) as exc:
         stats.error(f"Serper: {type(exc).__name__}: {exc}")
         return []
+
+
+def _exact_search_date(value: str) -> str:
+    value = (value or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", value):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            return ""
+    for date_format in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y"):
+        try:
+            return datetime.strptime(value, date_format).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def crawl_public_web_requests(
+    db: Database,
+    max_age_days: int = 14,
+    max_results_per_query: int = 10,
+    stats: Optional[CrawlStats] = None,
+) -> List[str]:
+    """Search public web indexes for fresh, dated customer requests in rotating city groups."""
+    stats = stats or CrawlStats()
+    inserted_ids: List[str] = []
+    if not settings.brave_search_api_key and not settings.serper_api_key:
+        stats.error("Public web search: configure BRAVE_SEARCH_API_KEY or SERPER_API_KEY")
+        return inserted_ids
+
+    groups = _rotating_city_groups()
+    stats.planned_cities.extend(city for group in groups for city in group)
+    city_names = [city for group in groups for city in group]
+    city_query = " OR ".join(f'"{city}"' for city in city_names)
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%d")
+    freshness = "pm" if max_age_days > 7 else "pw"
+    tbs = "qdr:m" if max_age_days > 7 else "qdr:w"
+
+    for slug, cfg in PROFESSIONS.items():
+        service_terms = " OR ".join(f'"{term}"' for term in cfg.keywords_pt[:4])
+        query = (
+            f'({city_query}) ("procuro" OR "preciso de" OR "alguém indica" OR '
+            f'"quem conhece" OR "me indiquem" OR "socorro" OR "preciso consertar") '
+            f'({service_terms}) after:{cutoff}'
+        )
+        stats.queries.append(query)
+        if settings.brave_search_api_key:
+            hits = _search_brave_web(
+                query, max_results=max_results_per_query, freshness=freshness, stats=stats,
+            )
+            backend = "Brave"
+        else:
+            hits = _search_serper_web(
+                query, max_results=max_results_per_query, tbs=tbs, stats=stats,
+            )
+            backend = "Serper"
+
+        items = []
+        for hit in hits:
+            text = f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ")
+            city = find_service_area_city(text)
+            items.append({
+                "post_date": _exact_search_date(hit.get("post_date") or ""),
+                "city": city,
+                "source": f"{backend} public search ({slug})",
+                "text": text,
+                "author_name": "Public web post",
+                "author_url": hit.get("url") or "",
+                "language": "pt",
+            })
+        inserted_ids.extend(_ingest_search_items(
+            db, items, f"Public web {backend} {slug}", stats,
+            max_results_per_query, max_age_days,
+        ))
+    return inserted_ids
 
 
 def _get_reddit_oauth_token(stats: Optional[CrawlStats] = None) -> str:
