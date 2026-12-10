@@ -6,6 +6,7 @@ from app.modules.aws_sync import (
     _extract_items,
     normalize_aws_provider,
     push_event_to_aws_webservice,
+    sync_providers_from_aws_webservice,
 )
 
 
@@ -83,3 +84,9 @@ def test_missing_dedicated_credential_fails_closed(monkeypatch):
 def test_crm_writeback_is_always_disabled():
     monkeypatch_result = push_event_to_aws_webservice("lead_sold", {"lead_id": "test"})
     assert monkeypatch_result["status"] == "blocked_no_approved_write_endpoint"
+
+
+def test_provider_sync_requires_explicit_feature_flag(monkeypatch):
+    monkeypatch.setattr(settings, "enable_aws_provider_sync", False)
+    result = sync_providers_from_aws_webservice(db=None)
+    assert result == {"status": "disabled_by_feature_flag", "synced": 0}
