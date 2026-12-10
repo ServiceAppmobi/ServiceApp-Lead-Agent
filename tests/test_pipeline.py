@@ -255,7 +255,9 @@ def test_aws_dynamics_crm_payload_normalization() -> None:
 def test_send_test_email_endpoint_safe_without_keys() -> None:
     from fastapi.testclient import TestClient
     import app.main as main_mod
+    from app.config import settings
 
+    settings.admin_api_token = "test_admin_token"
     client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
     r = client.post("/api/send-test-email?to_email=test@serviceapp.mobi&step=1", headers={"X-Admin-Token": "test_admin_token"})
     assert r.status_code == 200
