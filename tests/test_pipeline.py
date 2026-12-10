@@ -243,9 +243,11 @@ def test_aws_dynamics_crm_payload_normalization() -> None:
                 "FullName": "Carlos Hidráulica CRM",
                 "EmailAddress1": "carlos.crm@example.com.br",
                 "Telephone1": "+55 11 99999-0001",
-                "Category": "Encanador",
+                "service_category": "encanador",
                 "Address1_City": "São Paulo",
                 "Address1_Line2": "Pinheiros",
+                "latitude": -23.5667,
+                "longitude": -46.6914,
             }
         ]
     }
@@ -390,15 +392,16 @@ def test_service_area_includes_all_municipal_seats_within_50_km() -> None:
     assert lead.has_location
     assert _resolve_coordinates("", lead.city) == SAO_PAULO_AREA_CITIES["Guarulhos"]
     assert not _clean_with_heuristic("Procuro encanador urgente para vazamento").has_location
-    provider = normalize_aws_provider(
-        {
-            "EmailAddress1": "provider@example.com",
-            "Category": "Encanador",
-            "Address1_City": "Guarulhos",
-        }
-    )
-    assert provider["city"] == "Guarulhos"
-    assert (provider["lat"], provider["lng"]) == SAO_PAULO_AREA_CITIES["Guarulhos"]
+    # CRM provider records without a stable ID and explicit coordinates must fail closed.
+    import pytest
+    with pytest.raises(ValueError):
+        normalize_aws_provider(
+            {
+                "EmailAddress1": "provider@example.com",
+                "service_category": "encanador",
+                "Address1_City": "Guarulhos",
+            }
+        )
 
     city_batches = [
         {
