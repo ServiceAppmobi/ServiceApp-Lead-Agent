@@ -822,7 +822,8 @@ def test_whatsapp_twilio_webhook_and_group_export() -> None:
         }
         r_wa = client.post("/api/webhooks/twilio-whatsapp", content=body, headers=headers)
         assert r_wa.status_code == 200
-        assert "<Response><Message>" in r_wa.text
+        assert "<Response></Response>" in r_wa.text
+        assert "<Message>" not in r_wa.text
         raw = main_mod.db.fetch_one("SELECT * FROM raw_posts WHERE author_name = 'Carla Mendes'")
         assert raw is not None
         assert raw["author_phone"] == "+5511998887766"
