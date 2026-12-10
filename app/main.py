@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import re
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
