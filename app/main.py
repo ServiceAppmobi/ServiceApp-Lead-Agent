@@ -239,14 +239,9 @@ async def twilio_whatsapp_webhook(request: Request) -> Response:
                 db, from_raw=from_raw, body=body_text, profile_name=profile_name
             )
 
-    twiml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response><Message>"
-        "Olá! Recebemos sua mensagem na ServiceApp. Nossa equipe vai analisá-la."
-        "</Message></Response>"
-    )
-    if normalized_body in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "SAIR", "PARAR"}:
-        twiml = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
+    # Pusta odpowiedź TwiML: webhook wyłącznie odbiera i zapisuje wiadomości.
+    # Nie wysyłamy automatycznych odpowiedzi ani alertów WhatsApp/SMS.
+    twiml = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
     return Response(content=twiml, media_type="application/xml")
 
 
