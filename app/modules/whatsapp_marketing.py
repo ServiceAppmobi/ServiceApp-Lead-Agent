@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import os
 import re
+import uuid
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -58,6 +59,40 @@ def init_schema() -> None:
             from_phone TEXT NOT NULL,
             body TEXT NOT NULL DEFAULT '',
             received_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS whatsapp_marketing_audience (
+            contact_id TEXT PRIMARY KEY,
+            phone_e164 TEXT NOT NULL UNIQUE,
+            first_name TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'customer',
+            country TEXT NOT NULL DEFAULT '',
+            city TEXT NOT NULL DEFAULT '',
+            app_installed INTEGER NOT NULL DEFAULT 0,
+            app_registered INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT 'crm_sync',
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_wa_audience_segment ON whatsapp_marketing_audience(country,city,role,app_registered);
+        CREATE TABLE IF NOT EXISTS whatsapp_marketing_campaigns (
+            campaign_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            segment TEXT NOT NULL,
+            country TEXT NOT NULL DEFAULT '',
+            city TEXT NOT NULL DEFAULT '',
+            content_sid TEXT NOT NULL,
+            utm_campaign TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'prepared',
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS whatsapp_marketing_campaign_recipients (
+            campaign_id TEXT NOT NULL,
+            phone_e164 TEXT NOT NULL,
+            contact_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            twilio_sid TEXT,
+            error TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL,
+            PRIMARY KEY(campaign_id, phone_e164)
         );
         CREATE TABLE IF NOT EXISTS whatsapp_marketing_sends (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -188,3 +223,269 @@ def send_marketing_template(payload: TemplateSendRequest) -> Dict[str, Any]:
         conn.execute("INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,twilio_sid,created_at) VALUES(?,?,?,?,?)",
                      (phone, payload.content_sid, "submitted", twilio_sid, _now()))
     return {"status": "submitted", "phone": phone, "twilio_sid": twilio_sid, "template_only": True}
+
+
+class AudienceContact(BaseModel):
+    contact_id: str = Field(min_length=1, max_length=80)
+    phone: str
+    first_name: str = Field(default="", max_length=120)
+    role: str = Field(default="customer", pattern="^(customer|provider)$")
+    country: str = Field(default="", max_length=100)
+    city: str = Field(default="", max_length=120)
+    app_installed: bool = False
+    app_registered: bool = False
+    # CRM imports must never imply WhatsApp marketing consent.
+    whatsapp_opt_in: bool = False
+    consent_source: str = Field(default="", max_length=120)
+    consent_evidence: str = Field(default="", max_length=1000)
+
+
+class AudienceSyncRequest(BaseModel):
+    contacts: list[AudienceContact] = Field(min_length=1, max_length=1000)
+    source: str = Field(default="serviceapp_crm", max_length=120)
+
+
+class CampaignCreateRequest(BaseModel):
+    name: str = Field(min_length=3, max_length=120)
+    segment: str = Field(pattern="^(customers|providers|reactivation)$")
+    country: str = Field(default="Brasil", max_length=100)
+    city: str = Field(default="", max_length=120)
+    content_sid: str = Field(min_length=30, max_length=80)
+
+
+def _active_consent(conn: sqlite3.Connection, phone: str) -> bool:
+    row = conn.execute(
+        "SELECT opted_in,opted_out_at FROM whatsapp_marketing_consent WHERE phone_e164=?",
+        (phone,),
+    ).fetchone()
+    return bool(row and row["opted_in"] and not row["opted_out_at"])
+
+
+@router.post("/audience/sync", dependencies=[Depends(_require_admin)])
+def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
+    """Upsert CRM audience snapshots without deriving consent from a phone number."""
+    init_schema()
+    imported = 0
+    consented = 0
+    skipped = 0
+    now = _now()
+    with _connect() as conn:
+        for contact in payload.contacts:
+            try:
+                phone = normalize_phone(contact.phone)
+            except HTTPException:
+                skipped += 1
+                continue
+            conn.execute("""
+                INSERT INTO whatsapp_marketing_audience(
+                    contact_id,phone_e164,first_name,role,country,city,app_installed,app_registered,source,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(contact_id) DO UPDATE SET
+                    phone_e164=excluded.phone_e164,first_name=excluded.first_name,role=excluded.role,
+                    country=excluded.country,city=excluded.city,app_installed=excluded.app_installed,
+                    app_registered=excluded.app_registered,source=excluded.source,updated_at=excluded.updated_at
+            """, (
+                contact.contact_id, phone, contact.first_name, contact.role,
+                contact.country, contact.city, int(contact.app_installed),
+                int(contact.app_registered), payload.source, now,
+            ))
+            imported += 1
+            if contact.whatsapp_opt_in and contact.consent_source and contact.consent_evidence:
+                conn.execute("""
+                    INSERT INTO whatsapp_marketing_consent(
+                        phone_e164,opted_in,consented_at,consent_source,consent_evidence,
+                        consent_category,opted_out_at,updated_at
+                    ) VALUES(?,1,?,?,?,'marketing',NULL,?)
+                    ON CONFLICT(phone_e164) DO UPDATE SET
+                        opted_in=1,consented_at=excluded.consented_at,
+                        consent_source=excluded.consent_source,consent_evidence=excluded.consent_evidence,
+                        consent_category='marketing',opted_out_at=NULL,updated_at=excluded.updated_at
+                """, (phone, now, contact.consent_source, contact.consent_evidence, now))
+                consented += 1
+    return {
+        "imported_or_updated": imported,
+        "new_explicit_consents": consented,
+        "skipped_invalid_phones": skipped,
+        "consent_inferred_from_phone": False,
+        "source": payload.source,
+    }
+
+
+@router.post("/campaigns/prepare", dependencies=[Depends(_require_admin)])
+def prepare_campaign(payload: CampaignCreateRequest) -> Dict[str, Any]:
+    """Build a deduplicated campaign recipient snapshot from the synced CRM audience."""
+    init_schema()
+    if not payload.content_sid.startswith("HX"):
+        raise HTTPException(status_code=422, detail="A Twilio-approved Content Template SID is required")
+    campaign_id = str(uuid.uuid4())
+    now = _now()
+    utm_campaign = re.sub(r"[^a-z0-9]+", "-", payload.name.lower()).strip("-")[:80] or campaign_id[:8]
+    if payload.segment == "customers":
+        segment_sql = "role='customer' AND app_registered=0"
+    elif payload.segment == "providers":
+        segment_sql = "role='provider' AND app_registered=0"
+    else:
+        segment_sql = "app_registered=1"
+    with _connect() as conn:
+        conn.execute("""
+            INSERT INTO whatsapp_marketing_campaigns(
+                campaign_id,name,segment,country,city,content_sid,utm_campaign,status,created_at
+            ) VALUES(?,?,?,?,?,?,?,'prepared',?)
+        """, (campaign_id, payload.name, payload.segment, payload.country, payload.city, payload.content_sid, utm_campaign, now))
+        rows = conn.execute(f"""
+            SELECT a.contact_id,a.phone_e164
+            FROM whatsapp_marketing_audience a
+            JOIN whatsapp_marketing_consent c ON c.phone_e164=a.phone_e164
+            WHERE {segment_sql}
+              AND LOWER(TRIM(a.country))=LOWER(TRIM(?))
+              AND (?='' OR LOWER(TRIM(a.city))=LOWER(TRIM(?)))
+              AND c.opted_in=1 AND c.opted_out_at IS NULL
+            GROUP BY a.phone_e164
+        """, (payload.country, payload.city, payload.city)).fetchall()
+        for row in rows:
+            conn.execute("""
+                INSERT OR IGNORE INTO whatsapp_marketing_campaign_recipients(
+                    campaign_id,phone_e164,contact_id,status,created_at
+                ) VALUES(?,?,?,'pending',?)
+            """, (campaign_id, row["phone_e164"], row["contact_id"], now))
+        count = conn.execute(
+            "SELECT COUNT(*) AS c FROM whatsapp_marketing_campaign_recipients WHERE campaign_id=?",
+            (campaign_id,),
+        ).fetchone()["c"]
+    return {
+        "campaign_id": campaign_id,
+        "name": payload.name,
+        "segment": payload.segment,
+        "country": payload.country,
+        "city": payload.city,
+        "eligible_recipients": count,
+        "utm": {
+            "utm_source": "whatsapp",
+            "utm_medium": "marketing",
+            "utm_campaign": utm_campaign,
+        },
+        "status": "prepared",
+        "message_sent": False,
+    }
+
+
+@router.get("/campaigns/{campaign_id}/preview", dependencies=[Depends(_require_admin)])
+def preview_campaign(campaign_id: str) -> Dict[str, Any]:
+    init_schema()
+    with _connect() as conn:
+        campaign = conn.execute(
+            "SELECT * FROM whatsapp_marketing_campaigns WHERE campaign_id=?", (campaign_id,)
+        ).fetchone()
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        counts = conn.execute("""
+            SELECT status,COUNT(*) AS count
+            FROM whatsapp_marketing_campaign_recipients
+            WHERE campaign_id=? GROUP BY status
+        """, (campaign_id,)).fetchall()
+        daily = conn.execute("""
+            SELECT COUNT(DISTINCT phone_e164) AS c
+            FROM whatsapp_marketing_sends
+            WHERE created_at >= datetime('now','-24 hours')
+              AND status IN ('submitted','dry_run')
+        """).fetchone()["c"]
+    return {
+        "campaign": dict(campaign),
+        "recipient_status": {row["status"]: row["count"] for row in counts},
+        "unique_recipients_last_24h": daily,
+        "daily_safety_cap": 250,
+        "remaining_safety_capacity": max(0, 250 - daily),
+    }
+
+
+@router.post("/campaigns/{campaign_id}/dispatch", dependencies=[Depends(_require_admin)])
+def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str, Any]:
+    """Dispatch a small batch only; hard cap 250 unique recipients per rolling 24h."""
+    init_schema()
+    if batch_size < 1 or batch_size > 50:
+        raise HTTPException(status_code=422, detail="batch_size must be between 1 and 50")
+    with _connect() as conn:
+        campaign = conn.execute(
+            "SELECT * FROM whatsapp_marketing_campaigns WHERE campaign_id=?", (campaign_id,)
+        ).fetchone()
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        daily = conn.execute("""
+            SELECT COUNT(DISTINCT phone_e164) AS c
+            FROM whatsapp_marketing_sends
+            WHERE created_at >= datetime('now','-24 hours')
+              AND status IN ('submitted','dry_run')
+        """).fetchone()["c"]
+        remaining = max(0, 250 - daily)
+        recipients = conn.execute("""
+            SELECT r.phone_e164,r.contact_id
+            FROM whatsapp_marketing_campaign_recipients r
+            WHERE r.campaign_id=? AND r.status='pending'
+            ORDER BY r.created_at LIMIT ?
+        """, (campaign_id, min(batch_size, remaining))).fetchall()
+    if not recipients:
+        return {"campaign_id": campaign_id, "processed": 0, "reason": "daily_cap_reached_or_no_pending_recipients", "message_sent": False}
+    enabled = os.getenv("ENABLE_WHATSAPP_MARKETING", "false").strip().lower() in {"1","true","yes","on"}
+    dry_run = os.getenv("WHATSAPP_MARKETING_DRY_RUN", "true").strip().lower() not in {"0","false","no","off"}
+    if not enabled or dry_run:
+        status = "dry_run" if dry_run else "disabled"
+        now = _now()
+        with _connect() as conn:
+            for recipient in recipients:
+                if not _active_consent(conn, recipient["phone_e164"]):
+                    conn.execute("""
+                        UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='consent_missing_or_revoked'
+                        WHERE campaign_id=? AND phone_e164=?
+                    """, (campaign_id, recipient["phone_e164"]))
+                    continue
+                conn.execute("""
+                    UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE campaign_id=? AND phone_e164=?
+                """, (status, campaign_id, recipient["phone_e164"]))
+                conn.execute("""
+                    INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,created_at)
+                    VALUES(?,?,?,?)
+                """, (recipient["phone_e164"], campaign["content_sid"], status, now))
+        return {"campaign_id": campaign_id, "processed": len(recipients), "status": status, "message_sent": False}
+    if not settings.twilio_account_sid or not settings.twilio_auth_token or not settings.twilio_whatsapp_from:
+        raise HTTPException(status_code=503, detail="Twilio WhatsApp sender is not configured")
+    sent = 0
+    failed = 0
+    for recipient in recipients:
+        phone = recipient["phone_e164"]
+        with _connect() as conn:
+            if not _active_consent(conn, phone):
+                conn.execute("""
+                    UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='consent_missing_or_revoked'
+                    WHERE campaign_id=? AND phone_e164=?
+                """, (campaign_id, phone))
+                continue
+        url = f"https://api.twilio.com/2010-04-01/Accounts/{settings.twilio_account_sid}/Messages.json"
+        data = {
+            "From": settings.twilio_whatsapp_from if settings.twilio_whatsapp_from.startswith("whatsapp:") else f"whatsapp:{settings.twilio_whatsapp_from}",
+            "To": f"whatsapp:{phone}",
+            "ContentSid": campaign["content_sid"],
+            "ContentVariables": "{}",
+        }
+        try:
+            response = httpx.post(url, auth=(settings.twilio_account_sid, settings.twilio_auth_token), data=data, timeout=15.0)
+            response.raise_for_status()
+            sid = response.json().get("sid")
+            now = _now()
+            with _connect() as conn:
+                conn.execute("""
+                    UPDATE whatsapp_marketing_campaign_recipients SET status='submitted',twilio_sid=?
+                    WHERE campaign_id=? AND phone_e164=?
+                """, (sid, campaign_id, phone))
+                conn.execute("""
+                    INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,twilio_sid,created_at)
+                    VALUES(?,?,'submitted',?,?)
+                """, (phone, campaign["content_sid"], sid, now))
+            sent += 1
+        except Exception as exc:
+            with _connect() as conn:
+                conn.execute("""
+                    UPDATE whatsapp_marketing_campaign_recipients SET status='failed',error=?
+                    WHERE campaign_id=? AND phone_e164=?
+                """, (str(exc)[:500], campaign_id, phone))
+            failed += 1
+    return {"campaign_id": campaign_id, "submitted": sent, "failed": failed, "message_sent": sent > 0}
