@@ -430,6 +430,7 @@ class Settings:
     twilio_whatsapp_from: str = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
     enable_twilio_alerts: bool = _env_bool("ENABLE_TWILIO_ALERTS", False)
     # AWS WebService (SQL Express + Dynamics CRM)
+    enable_aws_provider_sync: bool = _env_bool("ENABLE_AWS_PROVIDER_SYNC", False)
     aws_providers_api_url: str = os.getenv("AWS_PROVIDERS_API_URL", "").strip().rstrip("/")
     aws_providers_api_key: str = os.getenv("AWS_PROVIDERS_API_KEY", "").strip()
     aws_auth_header: str = os.getenv("AWS_AUTH_HEADER", "Authorization").strip()
