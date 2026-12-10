@@ -253,6 +253,7 @@ def send_marketing_template(payload: TemplateSendRequest) -> Dict[str, Any]:
 class AudienceContact(BaseModel):
     contact_id: str = Field(min_length=1, max_length=80)
     phone: str
+    phone_country_code: str = Field(default="", max_length=8)
     first_name: str = Field(default="", max_length=120)
     role: str = Field(default="customer", pattern="^(customer|provider)$")
     country: str = Field(default="", max_length=100)
@@ -312,7 +313,7 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
                     app_installed=excluded.app_installed,app_registered=excluded.app_registered,
                     source=excluded.source,updated_at=excluded.updated_at
             """, (
-                contact.contact_id, phone, phone[1:3] if phone.startswith('+') else '', contact.first_name, contact.role,
+                contact.contact_id, phone, contact.phone_country_code or (phone[1:3] if phone.startswith('+') else ''), contact.first_name, contact.role,
                 contact.country, contact.city, int(contact.app_installed),
                 int(contact.app_registered), payload.source, now,
             ))
@@ -356,6 +357,7 @@ def sync_audience_from_dynamics() -> Dict[str, Any]:
         contacts=[AudienceContact(
             contact_id=str(item.get("contact_id") or ""),
             phone=str(item.get("phone") or ""),
+            phone_country_code=str(item.get("phone_country_code") or ""),
             first_name=str(item.get("first_name") or ""),
             role=str(item.get("role") or "customer"),
             country=str(item.get("country") or ""),
