@@ -765,11 +765,52 @@ async def twilio_marketing_status(request: Request) -> Dict[str, Any]:
     status = params.get("MessageStatus", "").lower()
     if not sid or status not in {"queued", "accepted", "sending", "sent", "delivered", "read", "failed", "undelivered"}:
         raise HTTPException(status_code=400, detail="Invalid Twilio status callback")
+    allowed_transitions = {
+        "submitted": {"queued", "accepted", "sending", "sent", "delivered", "read", "failed", "undelivered"},
+        "queued": {"accepted", "sending", "sent", "delivered", "read", "failed", "undelivered"},
+        "accepted": {"sending", "sent", "delivered", "read", "failed", "undelivered"},
+        "sending": {"sent", "delivered", "read", "failed", "undelivered"},
+        "sent": {"delivered", "read", "failed", "undelivered"},
+        "delivered": {"read"},
+        "read": set(),
+        "failed": set(),
+        "undelivered": set(),
+    }
     with _connect() as conn:
-        conn.execute("UPDATE whatsapp_marketing_sends SET status=? WHERE twilio_sid=?", (status, sid))
-        conn.execute("UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE twilio_sid=?", (status, sid))
-        row = conn.execute("SELECT phone_e164,campaign_id FROM whatsapp_marketing_campaign_recipients WHERE twilio_sid=?", (sid,)).fetchone()
-        if row:
-            conn.execute("UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status=?,last_whatsapp_campaign=?,updated_at=? WHERE phone_e164=?",
-                         (status, row["campaign_id"], _now(), row["phone_e164"]))
-    return {"updated": True, "message_status": status}
+        send_row = conn.execute(
+            "SELECT phone_e164,status FROM whatsapp_marketing_sends WHERE twilio_sid=? ORDER BY id DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        recipient = conn.execute(
+            "SELECT phone_e164,campaign_id,status FROM whatsapp_marketing_campaign_recipients WHERE twilio_sid=?",
+            (sid,),
+        ).fetchone()
+        if not send_row or not recipient:
+            return {"updated": False, "message_status": status, "reason": "unknown_message_sid"}
+
+        current_send_status = (send_row["status"] or "submitted").lower()
+        current_recipient_status = (recipient["status"] or "pending").lower()
+        send_can_advance = status == current_send_status or status in allowed_transitions.get(current_send_status, set())
+        recipient_can_advance = status == current_recipient_status or status in allowed_transitions.get(current_recipient_status, set())
+        if send_can_advance:
+            conn.execute("UPDATE whatsapp_marketing_sends SET status=? WHERE twilio_sid=?", (status, sid))
+        if recipient_can_advance:
+            conn.execute("UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE twilio_sid=?", (status, sid))
+
+        # Update the audience summary only when this SID is still the latest send
+        # for the phone and the audience points at this same campaign.
+        latest_send = conn.execute(
+            "SELECT twilio_sid FROM whatsapp_marketing_sends WHERE phone_e164=? ORDER BY id DESC LIMIT 1",
+            (recipient["phone_e164"],),
+        ).fetchone()
+        audience = conn.execute(
+            "SELECT last_whatsapp_campaign FROM whatsapp_marketing_audience WHERE phone_e164=?",
+            (recipient["phone_e164"],),
+        ).fetchone()
+        if (recipient_can_advance and latest_send and latest_send["twilio_sid"] == sid
+                and audience and audience["last_whatsapp_campaign"] == recipient["campaign_id"]):
+            conn.execute(
+                "UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status=?,updated_at=? WHERE phone_e164=?",
+                (status, _now(), recipient["phone_e164"]),
+            )
+    return {"updated": bool(send_can_advance or recipient_can_advance), "message_status": status}
