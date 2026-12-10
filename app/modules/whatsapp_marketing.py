@@ -296,7 +296,7 @@ class AudienceContact(BaseModel):
 
 
 class AudienceSyncRequest(BaseModel):
-    contacts: list[AudienceContact] = Field(min_length=0, max_length=1000)
+    contacts: list[AudienceContact] = Field(min_length=0, max_length=20000)
     source: str = Field(default="serviceapp_crm", max_length=120)
 
 
