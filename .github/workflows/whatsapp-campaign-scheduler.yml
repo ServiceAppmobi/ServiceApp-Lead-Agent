@@ -1,0 +1,34 @@
+name: WhatsApp scheduled campaign dispatcher
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: serviceapp-whatsapp-marketing-dispatch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch-due-campaigns:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch due, explicitly scheduled campaigns
+        env:
+          SERVICEAPP_LEAD_AGENT_URL: ${{ secrets.SERVICEAPP_LEAD_AGENT_URL }}
+          SERVICEAPP_MARKETING_ADMIN_TOKEN: ${{ secrets.SERVICEAPP_MARKETING_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SERVICEAPP_LEAD_AGENT_URL" || -z "$SERVICEAPP_MARKETING_ADMIN_TOKEN" ]]; then
+            echo "Marketing scheduler secrets are not configured; no campaign action taken."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "$SERVICEAPP_LEAD_AGENT_URL/api/whatsapp/marketing/campaigns/dispatch-due" \
+            --header "X-Admin-Token: $SERVICEAPP_MARKETING_ADMIN_TOKEN" \
+            --header "Content-Type: application/json"

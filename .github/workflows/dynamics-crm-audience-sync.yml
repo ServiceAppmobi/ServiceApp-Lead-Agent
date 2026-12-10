@@ -1,0 +1,34 @@
+name: Dynamics CRM audience and provider service sync
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: serviceapp-dynamics-crm-audience-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync-crm-audience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sync all Dynamics Contacts and Leads and reconcile provider services
+        env:
+          SERVICEAPP_LEAD_AGENT_URL: ${{ secrets.SERVICEAPP_LEAD_AGENT_URL }}
+          SERVICEAPP_MARKETING_ADMIN_TOKEN: ${{ secrets.SERVICEAPP_MARKETING_ADMIN_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SERVICEAPP_LEAD_AGENT_URL" || -z "$SERVICEAPP_MARKETING_ADMIN_TOKEN" ]]; then
+            echo "CRM sync secrets are not configured; no CRM action taken."
+            exit 0
+          fi
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            "$SERVICEAPP_LEAD_AGENT_URL/api/whatsapp/marketing/audience/sync-from-crm" \
+            --header "X-Admin-Token: $SERVICEAPP_MARKETING_ADMIN_TOKEN" \
+            --header "Content-Type: application/json"

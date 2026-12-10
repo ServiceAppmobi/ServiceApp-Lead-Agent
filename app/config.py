@@ -448,6 +448,10 @@ class Settings:
     reddit_client_secret: str = os.getenv("REDDIT_CLIENT_SECRET", "").strip()
     brave_search_api_key: str = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
     serper_api_key: str = os.getenv("SERPER_API_KEY", "").strip()
+    marketing_crm_audience_url: str = os.getenv("MARKETING_CRM_AUDIENCE_URL", "").strip()
+    marketing_crm_sync_token: str = os.getenv("MARKETING_CRM_SYNC_TOKEN", "").strip()
+    marketing_crm_provider_sync_token: str = os.getenv("MARKETING_CRM_PROVIDER_SYNC_TOKEN", "").strip()
+    whatsapp_marketing_cost_per_message_brl: float = float(os.getenv("WHATSAPP_MARKETING_COST_PER_MESSAGE_BRL", "0.3217"))
     database_path: str = os.getenv("DATABASE_PATH", "./serviceapp_leads.db")
 
 

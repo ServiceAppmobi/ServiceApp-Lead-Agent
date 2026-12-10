@@ -35,7 +35,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --reload --port 8000
+uvicorn app.marketing_app:app --reload --port 8000
 ```
 
 Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kliknij **„Uruchom test São Paulo (5 zawodów)”**, aby zobaczyć pełny przepływ i podgląd HTML wygenerowanych maili po portugalsku.
@@ -64,3 +64,52 @@ Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kl
 - The GitHub Actions -> application lead-sync endpoint separately requires `CRON_SYNC_TOKEN` in both GitHub Actions secrets and the AWS environment. If it is missing, sync fails closed with HTTP 503.
 - Keep the Twilio webhook and Stripe webhook as their own signature-verified public entry points. The Facebook POST receiver is admin-protected until a proper Meta signature-validation implementation is added.
 - Never put either token in source control, Docker build context, URLs, or chat messages.
+
+
+## WhatsApp marketing — consent-gated pilot (Brazil)
+
+The marketing dispatcher is separate from operational alerts and is deliberately inactive by default.
+
+- `POST /api/whatsapp/marketing/consent` (admin token): record an explicit marketing-only opt-in with E.164 phone, capture source, and evidence. Call this only after a real affirmative opt-in has been captured in the app/site; do not infer consent from registration, an inbound support message, or an existing phone number.
+- `POST /api/whatsapp/marketing/send-template` (admin token): sends to one recipient only, requires active marketing consent and a Twilio-approved WhatsApp Content Template SID (`HX...`). Free-form body marketing is not supported.
+- `ENABLE_WHATSAPP_MARKETING=false` and `WHATSAPP_MARKETING_DRY_RUN=true` are the defaults. Both must be deliberately configured for a live test. The single-recipient `send-template` route is distinct from the campaign batch dispatch route described below.
+- The production entrypoint `app.marketing_app:app` mounts these routes. The inbound Twilio middleware verifies the signature, deduplicates accepted MessageSid values, and persists STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT/SAIR/PARAR as marketing opt-outs.
+- Opt-out is channel-specific and remains separate from transactional/service messages. Re-consent must be explicitly captured and audited; a START/UNSTOP keyword alone does not grant marketing consent.
+- The SQLite consent tables use the configured `DATABASE_PATH`. Production must use the existing durable shared database location; do not rely on ephemeral instance storage.
+
+This code does not create or submit Meta templates, change Twilio sender configuration, deploy to AWS, or start campaigns. Before launch, add an explicit WhatsApp marketing consent control to the customer/provider UX, define the final Portuguese consent text and privacy notice, submit/approve the appropriate Meta Marketing template, and validate delivery/opt-out behavior with a small internal test.
+
+
+### Campaign segmentation and existing Dynamics audience
+
+- `POST /api/whatsapp/marketing/audience/sync-from-crm` pulls the existing registered ServiceApp customer/provider contacts from the private backend export endpoint. Required configuration: `MARKETING_CRM_AUDIENCE_URL`, `MARKETING_CRM_SYNC_TOKEN`, and the separately scoped `MARKETING_CRM_PROVIDER_SYNC_TOKEN` for the provider-service reconciliation write.
+- The sync carries contact ID, E.164 phone, country, city and customer/provider role. It marks these CRM app accounts as registered. It does **not** guess whether the app is currently installed.
+- Importing a CRM phone number never creates WhatsApp marketing consent. All existing contacts remain excluded until an explicit, evidenced WhatsApp marketing opt-in is captured.
+- `POST /api/whatsapp/marketing/audience/sync` supports a secure CRM sync payload; consent is only stored when both explicit opt-in and consent evidence/source are present.
+- Campaign segments: `customers` (not registered), `providers` (not registered), and `reactivation` (registered app users). Country and optional city filters support São Paulo-first targeting.
+- `POST /api/whatsapp/marketing/campaigns/prepare` snapshots eligible, consented, deduplicated contacts and creates UTM campaign attribution. Twilio template placeholders can use `{{first_name}}`, `{{city}}`, and `{{download_url}}` through numbered Content Template variables.
+- `POST /api/whatsapp/marketing/campaigns/{id}/dispatch` processes batches of up to 50. A hard application safety cap of 250 unique recipients per rolling 24 hours applies across campaigns; Meta's actual account-level limit may be lower and must also be respected.
+- Twilio status callbacks update queued/sent/delivered/read/failed outcomes. Campaign events can record clicks, app installs, app registrations and successful lead conversions; app install/registration callbacks still need to be connected to the mobile/web attribution flow.
+- Reports are available at `GET /api/whatsapp/marketing/campaigns/{id}/report`.
+
+The CRM export endpoint only exports existing registered ServiceApp customers and providers. New prospect leads from other sources remain a separate audience stream. The marketing consent field is intentionally not written into Dynamics until the authoritative CRM field has been confirmed. No live campaign is activated by these changes.
+
+
+### Campaign scheduling and cost reporting
+
+- A campaign may include a timezone-aware `scheduled_at` timestamp when prepared. Campaigns without it remain in `prepared` state and are never picked up automatically.
+- The GitHub Actions workflow `.github/workflows/whatsapp-campaign-scheduler.yml` checks every 30 minutes for campaigns explicitly marked `scheduled`. It calls `POST /api/whatsapp/marketing/campaigns/dispatch-due`.
+- Configure GitHub repository secrets `SERVICEAPP_LEAD_AGENT_URL` and `SERVICEAPP_MARKETING_ADMIN_TOKEN`. The dispatcher remains paused unless the server has `ENABLE_WHATSAPP_MARKETING=true` and `WHATSAPP_MARKETING_DRY_RUN=false`.
+- Each scheduler pass processes up to 25 recipients per due campaign; the global rolling 24-hour safety cap remains 250 unique recipients across all campaigns.
+- Estimated Meta messaging cost and cost per registration are reported using `WHATSAPP_MARKETING_COST_PER_MESSAGE_BRL` (default R$0.3217 from the initial planning estimate; update this setting to the current Meta tariff before launch).
+
+
+### Dynamics device and provider service sync
+
+- The CRM sync first calls the authenticated backend `/api/internal/marketing/sync-provider-services` route to reconcile existing provider service links from Account to Contact, then fetches the audience export.
+- All Dynamics Contacts and Leads are mirrored into `whatsapp_marketing_crm_records`, including records without phone numbers. Active registered devices are stored as `Android`, `iOS`, or `Windows`; no active device record is reported as `Unknown`.
+- Lead platform is populated only from a linked Contact or an exact phone-digit match to a Contact. Otherwise it remains `Unknown`.
+- Provider service names are imported only from the English service catalogue translation (`new_Jezyk=100000001`); stable Subject IDs are retained for reconciliation.
+- WhatsApp marketing consent is still never inferred from device platform, CRM presence, or phone number.
+
+- The separate `.github/workflows/dynamics-crm-audience-sync.yml` workflow refreshes the full Dynamics Contact/Lead mirror and reconciles provider service links every six hours, plus on manual dispatch. It uses the same existing Agent URL/admin-token GitHub secrets; no new infrastructure is required.
