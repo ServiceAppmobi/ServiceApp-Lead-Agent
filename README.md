@@ -78,3 +78,18 @@ The marketing dispatcher is separate from operational alerts and is deliberately
 - The SQLite consent tables use the configured `DATABASE_PATH`. Production must use the existing durable shared database location; do not rely on ephemeral instance storage.
 
 This code does not create or submit Meta templates, change Twilio sender configuration, deploy to AWS, or start campaigns. Before launch, add an explicit WhatsApp marketing consent control to the customer/provider UX, define the final Portuguese consent text and privacy notice, submit/approve the appropriate Meta Marketing template, and validate delivery/opt-out behavior with a small internal test.
+
+
+### Campaign segmentation and existing Dynamics audience
+
+- `POST /api/whatsapp/marketing/audience/sync-from-crm` pulls the existing registered ServiceApp customer/provider contacts from the private backend export endpoint. Required configuration: `MARKETING_CRM_AUDIENCE_URL` and `MARKETING_CRM_SYNC_TOKEN`.
+- The sync carries contact ID, E.164 phone, country, city and customer/provider role. It marks these CRM app accounts as registered. It does **not** guess whether the app is currently installed.
+- Importing a CRM phone number never creates WhatsApp marketing consent. All existing contacts remain excluded until an explicit, evidenced WhatsApp marketing opt-in is captured.
+- `POST /api/whatsapp/marketing/audience/sync` supports a secure CRM sync payload; consent is only stored when both explicit opt-in and consent evidence/source are present.
+- Campaign segments: `customers` (not registered), `providers` (not registered), and `reactivation` (registered app users). Country and optional city filters support São Paulo-first targeting.
+- `POST /api/whatsapp/marketing/campaigns/prepare` snapshots eligible, consented, deduplicated contacts and creates UTM campaign attribution. Twilio template placeholders can use `{{first_name}}`, `{{city}}`, and `{{download_url}}` through numbered Content Template variables.
+- `POST /api/whatsapp/marketing/campaigns/{id}/dispatch` processes batches of up to 50. A hard application safety cap of 250 unique recipients per rolling 24 hours applies across campaigns; Meta's actual account-level limit may be lower and must also be respected.
+- Twilio status callbacks update queued/sent/delivered/read/failed outcomes. Campaign events can record clicks, app installs, app registrations and successful lead conversions; app install/registration callbacks still need to be connected to the mobile/web attribution flow.
+- Reports are available at `GET /api/whatsapp/marketing/campaigns/{id}/report`.
+
+The CRM export endpoint only exports existing registered ServiceApp customers and providers. New prospect leads from other sources remain a separate audience stream. The marketing consent field is intentionally not written into Dynamics until the authoritative CRM field has been confirmed. No live campaign is activated by these changes.
