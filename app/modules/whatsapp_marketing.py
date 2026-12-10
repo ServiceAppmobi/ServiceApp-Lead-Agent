@@ -72,12 +72,32 @@ def init_schema() -> None:
             city TEXT NOT NULL DEFAULT '',
             app_installed INTEGER NOT NULL DEFAULT 0,
             app_registered INTEGER NOT NULL DEFAULT 0,
+            device_platform TEXT NOT NULL DEFAULT 'Unknown',
+            provided_services TEXT NOT NULL DEFAULT '[]',
+            provided_service_ids TEXT NOT NULL DEFAULT '[]',
             source TEXT NOT NULL DEFAULT 'crm_sync',
             whatsapp_campaign_status TEXT NOT NULL DEFAULT 'not_contacted',
             last_whatsapp_campaign TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_wa_audience_segment ON whatsapp_marketing_audience(country,city,role,app_registered);
+        CREATE TABLE IF NOT EXISTS whatsapp_marketing_crm_records (
+            entity_name TEXT NOT NULL,
+            record_id TEXT NOT NULL,
+            phone TEXT NOT NULL DEFAULT '',
+            first_name TEXT NOT NULL DEFAULT '',
+            last_name TEXT NOT NULL DEFAULT '',
+            email TEXT NOT NULL DEFAULT '',
+            country TEXT NOT NULL DEFAULT '',
+            city TEXT NOT NULL DEFAULT '',
+            device_platform TEXT NOT NULL DEFAULT 'Unknown',
+            device_platforms TEXT NOT NULL DEFAULT '[]',
+            provided_services TEXT NOT NULL DEFAULT '[]',
+            provided_service_ids TEXT NOT NULL DEFAULT '[]',
+            app_registered INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(entity_name,record_id)
+        );
         CREATE TABLE IF NOT EXISTS whatsapp_marketing_campaigns (
             campaign_id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -128,6 +148,9 @@ def init_schema() -> None:
             ("phone_country_code", "TEXT NOT NULL DEFAULT ''"),
             ("whatsapp_campaign_status", "TEXT NOT NULL DEFAULT 'not_contacted'"),
             ("last_whatsapp_campaign", "TEXT NOT NULL DEFAULT ''"),
+            ("device_platform", "TEXT NOT NULL DEFAULT 'Unknown'"),
+            ("provided_services", "TEXT NOT NULL DEFAULT '[]'"),
+            ("provided_service_ids", "TEXT NOT NULL DEFAULT '[]'"),
         ):
             if column not in audience_columns:
                 conn.execute(f"ALTER TABLE whatsapp_marketing_audience ADD COLUMN {column} {definition}")
@@ -263,6 +286,9 @@ class AudienceContact(BaseModel):
     city: str = Field(default="", max_length=120)
     app_installed: bool = False
     app_registered: bool = False
+    device_platform: str = Field(default="Unknown", max_length=80)
+    provided_services: list[str] = Field(default_factory=list, max_length=100)
+    provided_service_ids: list[str] = Field(default_factory=list, max_length=100)
     # CRM imports must never imply WhatsApp marketing consent.
     whatsapp_opt_in: bool = False
     consent_source: str = Field(default="", max_length=120)
@@ -317,17 +343,22 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
                 continue
             conn.execute("""
                 INSERT INTO whatsapp_marketing_audience(
-                    contact_id,phone_e164,phone_country_code,first_name,role,country,city,app_installed,app_registered,source,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                    contact_id,phone_e164,phone_country_code,first_name,role,country,city,app_installed,app_registered,
+                    device_platform,provided_services,provided_service_ids,source,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(contact_id) DO UPDATE SET
                     phone_e164=excluded.phone_e164,phone_country_code=excluded.phone_country_code,
                     first_name=excluded.first_name,role=excluded.role,country=excluded.country,city=excluded.city,
                     app_installed=excluded.app_installed,app_registered=excluded.app_registered,
-                    source=excluded.source,updated_at=excluded.updated_at
+                    device_platform=excluded.device_platform,provided_services=excluded.provided_services,
+                    provided_service_ids=excluded.provided_service_ids,source=excluded.source,updated_at=excluded.updated_at
             """, (
                 contact.contact_id, phone, contact.phone_country_code or (phone[1:3] if phone.startswith('+') else ''), contact.first_name, contact.role,
                 contact.country, contact.city, int(contact.app_installed),
-                int(contact.app_registered), payload.source, now,
+                int(contact.app_registered), contact.device_platform,
+                json.dumps(contact.provided_services, ensure_ascii=False),
+                json.dumps(contact.provided_service_ids),
+                payload.source, now,
             ))
             imported += 1
             if contact.whatsapp_opt_in and contact.consent_source and contact.consent_evidence:
@@ -357,11 +388,17 @@ def sync_audience_from_dynamics() -> Dict[str, Any]:
     """Pull the existing registered ServiceApp audience from the authenticated backend CRM export."""
     if not settings.marketing_crm_audience_url or not settings.marketing_crm_sync_token:
         raise HTTPException(status_code=503, detail="Dynamics marketing audience sync is not configured")
-    response = httpx.get(settings.marketing_crm_audience_url,
-                         headers={"X-Marketing-Sync-Token": settings.marketing_crm_sync_token}, timeout=45.0)
+    headers = {"X-Marketing-Sync-Token": settings.marketing_crm_sync_token}
+    sync_url = settings.marketing_crm_audience_url.rsplit("/", 1)[0] + "/sync-provider-services"
+    service_sync_response = httpx.post(sync_url, headers=headers, timeout=90.0)
+    service_sync_response.raise_for_status()
+    response = httpx.get(settings.marketing_crm_audience_url, headers=headers, timeout=90.0)
     response.raise_for_status()
     payload = response.json()
     contacts = payload.get("contacts") or []
+    records = payload.get("records") or []
+    if not isinstance(records, list):
+        raise HTTPException(status_code=502, detail="CRM record export is invalid")
     if not isinstance(contacts, list):
         raise HTTPException(status_code=502, detail="CRM audience response is invalid")
     sync_payload = AudienceSyncRequest(
@@ -376,10 +413,42 @@ def sync_audience_from_dynamics() -> Dict[str, Any]:
             city=str(item.get("city") or ""),
             app_installed=bool(item.get("app_installed", False)),
             app_registered=bool(item.get("app_registered", True)),
+            device_platform=str(item.get("device_platform") or "Unknown"),
+            provided_services=[str(x) for x in (item.get("provided_services") or []) if x],
+            provided_service_ids=[str(x) for x in (item.get("provided_service_ids") or []) if x],
             whatsapp_opt_in=False,
         ) for item in contacts if item.get("contact_id") and item.get("phone")]
     )
     result = sync_marketing_audience(sync_payload)
+    now = _now()
+    records_imported = 0
+    with _connect() as conn:
+        for record in records:
+            entity_name = str(record.get("entity_name") or "").lower()
+            record_id = str(record.get("record_id") or "")
+            if entity_name not in {"contact", "lead"} or not record_id:
+                continue
+            conn.execute("""
+                INSERT INTO whatsapp_marketing_crm_records(
+                    entity_name,record_id,phone,first_name,last_name,email,country,city,device_platform,
+                    device_platforms,provided_services,provided_service_ids,app_registered,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(entity_name,record_id) DO UPDATE SET
+                    phone=excluded.phone,first_name=excluded.first_name,last_name=excluded.last_name,
+                    email=excluded.email,country=excluded.country,city=excluded.city,
+                    device_platform=excluded.device_platform,device_platforms=excluded.device_platforms,
+                    provided_services=excluded.provided_services,provided_service_ids=excluded.provided_service_ids,
+                    app_registered=excluded.app_registered,updated_at=excluded.updated_at
+            """, (
+                entity_name, record_id, str(record.get("phone") or ""), str(record.get("first_name") or ""),
+                str(record.get("last_name") or ""), str(record.get("email") or ""), str(record.get("country") or ""),
+                str(record.get("city") or ""), str(record.get("device_platform") or "Unknown"),
+                json.dumps(record.get("device_platforms") or []), json.dumps(record.get("provided_services") or [], ensure_ascii=False),
+                json.dumps(record.get("provided_service_ids") or []), int(bool(record.get("app_registered", False))), now
+            ))
+            records_imported += 1
+    result["crm_records_imported_or_updated"] = records_imported
+    result["provider_service_sync"] = service_sync_response.json()
     result["crm_export_total"] = payload.get("total", len(contacts))
     result["crm_source"] = payload.get("source", "Dynamics CRM")
     result["marketing_consent_imported"] = False
