@@ -395,11 +395,14 @@ def sync_audience_from_dynamics() -> Dict[str, Any]:
     """Pull the existing registered ServiceApp audience from the authenticated backend CRM export."""
     if not settings.marketing_crm_audience_url or not settings.marketing_crm_sync_token:
         raise HTTPException(status_code=503, detail="Dynamics marketing audience sync is not configured")
-    headers = {"X-Marketing-Sync-Token": settings.marketing_crm_sync_token}
+    if not settings.marketing_crm_provider_sync_token:
+        raise HTTPException(status_code=503, detail="Dynamics provider-service reconciliation is not configured")
+    read_headers = {"X-Marketing-Sync-Token": settings.marketing_crm_sync_token}
+    write_headers = {"X-Provider-Service-Sync-Token": settings.marketing_crm_provider_sync_token}
     sync_url = settings.marketing_crm_audience_url.rsplit("/", 1)[0] + "/sync-provider-services"
-    service_sync_response = httpx.post(sync_url, headers=headers, timeout=90.0)
+    service_sync_response = httpx.post(sync_url, headers=write_headers, timeout=90.0)
     service_sync_response.raise_for_status()
-    response = httpx.get(settings.marketing_crm_audience_url, headers=headers, timeout=90.0)
+    response = httpx.get(settings.marketing_crm_audience_url, headers=read_headers, timeout=90.0)
     response.raise_for_status()
     payload = response.json()
     contacts = payload.get("contacts") or []
