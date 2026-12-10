@@ -509,8 +509,13 @@ def campaign_report(campaign_id: str) -> Dict[str, Any]:
             raise HTTPException(status_code=404, detail="Campaign not found")
         sends = conn.execute("SELECT status,COUNT(*) AS count FROM whatsapp_marketing_campaign_recipients WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
         events = conn.execute("SELECT event_type,COUNT(DISTINCT phone_e164) AS unique_contacts FROM whatsapp_marketing_events WHERE campaign_id=? GROUP BY event_type", (campaign_id,)).fetchall()
+        delivered = conn.execute("SELECT COUNT(DISTINCT phone_e164) AS c FROM whatsapp_marketing_campaign_recipients WHERE campaign_id=? AND status IN ('delivered','read')", (campaign_id,)).fetchone()["c"]
+        registered = conn.execute("SELECT COUNT(DISTINCT phone_e164) AS c FROM whatsapp_marketing_events WHERE campaign_id=? AND event_type='app_registered'", (campaign_id,)).fetchone()["c"]
+    estimated_cost = round(delivered * settings.whatsapp_marketing_cost_per_message_brl, 2)
     return {"campaign": dict(campaign), "recipient_status": {r["status"]: r["count"] for r in sends},
-            "unique_events": {r["event_type"]: r["unique_contacts"] for r in events}}
+            "unique_events": {r["event_type"]: r["unique_contacts"] for r in events},
+            "delivered_or_read": delivered, "estimated_meta_cost_brl": estimated_cost,
+            "estimated_cost_per_registration_brl": round(estimated_cost / registered, 2) if registered else None}
 
 @router.post("/campaigns/{campaign_id}/dispatch", dependencies=[Depends(_require_admin)])
 def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str, Any]:
@@ -612,10 +617,16 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
             sent += 1
         except Exception as exc:
             with _connect() as conn:
+                now = _now()
                 conn.execute("""
                     UPDATE whatsapp_marketing_campaign_recipients SET status='failed',error=?
                     WHERE campaign_id=? AND phone_e164=?
                 """, (str(exc)[:500], campaign_id, phone))
+                conn.execute("""
+                    INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,created_at)
+                    VALUES(?,?,'failed',?)
+                """, (phone, campaign["content_sid"], now))
+                conn.execute("UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status='failed',last_whatsapp_campaign=?,updated_at=? WHERE phone_e164=?", (campaign_id, now, phone))
             failed += 1
     return {"campaign_id": campaign_id, "submitted": sent, "failed": failed, "message_sent": sent > 0}
 
