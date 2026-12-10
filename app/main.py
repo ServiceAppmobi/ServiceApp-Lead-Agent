@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import re
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, quote
+from urllib.parse import parse_qs, quote, urlparse
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from twilio.request_validator import RequestValidator
 
 from app.config import PROFESSIONS, settings
 from app.database import Database, utc_now_iso
@@ -36,13 +38,23 @@ app = FastAPI(
 
 db = Database()
 
+
+def require_admin(request: Request) -> None:
+    """Fail-closed guard for private operational and personal-data API routes."""
+    expected = settings.admin_api_token
+    if not expected:
+        raise HTTPException(status_code=503, detail="Admin API is not configured")
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not supplied or not hmac.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Invalid admin token")
+
 # 1x1 transparent GIF do śledzenia otwarć maila
 TRANSPARENT_GIF = base64.b64decode(
     "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
 )
 
 
-@app.get("/api/stats")
+@app.get("/api/stats", dependencies=[Depends(require_admin)])
 def get_stats() -> Dict[str, Any]:
     raw_count = db.fetch_one("SELECT COUNT(*) as c FROM raw_posts")["c"]
     leads_by_status = db.fetch_all(
@@ -91,13 +103,13 @@ def get_stats() -> Dict[str, Any]:
     }
 
 
-@app.post("/api/seed-providers")
+@app.post("/api/seed-providers", dependencies=[Depends(require_admin)])
 def api_seed_providers() -> Dict[str, Any]:
     count = seed_sao_paulo_providers(db)
     return {"seeded": count, "city": "São Paulo", "professions": list(PROFESSIONS.keys())}
 
 
-@app.post("/api/ingest")
+@app.post("/api/ingest", dependencies=[Depends(require_admin)])
 def api_ingest_post(post: RawPostIn, run_pipeline: bool = True) -> Dict[str, Any]:
     res = ingest_raw_post(db, post)
     cycle = run_full_cycle(db, load_demo=False, crawl_reddit=False) if run_pipeline else None
@@ -110,10 +122,11 @@ async def api_sync_lead(request: Request) -> Dict[str, Any]:
     Synchronizuje lead utworzony na GitHub Actions cron do bazy produkcyjnej na AWS,
     dzięki czemu strony /lead/{id}/buy i /lead/{id}/success zawsze znajdują ten lead.
     """
-    if settings.cron_sync_token:
-        token = (request.headers.get("x-sync-token") or "").strip()
-        if token != settings.cron_sync_token:
-            raise HTTPException(status_code=403, detail="Invalid X-Sync-Token")
+    if not settings.cron_sync_token:
+        raise HTTPException(status_code=503, detail="Lead sync is not configured")
+    token = (request.headers.get("x-sync-token") or "").strip()
+    if not token or not hmac.compare_digest(token, settings.cron_sync_token):
+        raise HTTPException(status_code=403, detail="Invalid X-Sync-Token")
 
     data = await request.json()
     lead_id = str(data.get("lead_id") or "").strip()
@@ -181,34 +194,58 @@ async def api_sync_lead(request: Request) -> Dict[str, Any]:
     return {"synced": True, "lead_id": lead_id}
 
 
+@app.get("/healthz")
+def healthz() -> Dict[str, str]:
+    """Minimalny health check dla load balancera; bez ujawniania danych operacyjnych."""
+    return {"status": "ok"}
+
+
 @app.post("/api/webhooks/twilio-whatsapp")
 async def twilio_whatsapp_webhook(request: Request) -> Response:
     """
-    Oficjalny webhook dla Twojego firmowego Twilio WhatsApp.
-    Odbiera wiadomość klienta (form-urlencoded), zapisuje numer telefonu, uruchamia pipeline
-    i odsyła uprzejmą automatyczną odpowiedź po portugalsku (TwiML XML).
+    Bezpieczny webhook przychodzących wiadomości Twilio WhatsApp.
+    Weryfikuje X-Twilio-Signature na kanonicznym HTTPS URL, zapisuje wiadomość
+    i NIE uruchamia automatycznie pipeline'u ani wysyłki wiadomości.
     """
+    if not settings.twilio_auth_token:
+        raise HTTPException(status_code=503, detail="Twilio webhook is not configured")
+    public_url = settings.public_base_url.rstrip("/")
+    parsed_public_url = urlparse(public_url)
+    if parsed_public_url.scheme != "https" or not parsed_public_url.netloc:
+        raise HTTPException(status_code=503, detail="HTTPS PUBLIC_BASE_URL is required")
+
     raw_body = (await request.body()).decode("utf-8", errors="replace")
-    parsed = parse_qs(raw_body)
+    parsed = parse_qs(raw_body, keep_blank_values=True)
+    params = {key: values[-1] for key, values in parsed.items()}
+    signature = request.headers.get("X-Twilio-Signature", "")
+    canonical_url = f"{public_url}{request.url.path}"
+    if request.url.query:
+        canonical_url = f"{canonical_url}?{request.url.query}"
+
+    validator = RequestValidator(settings.twilio_auth_token)
+    if not signature or not validator.validate(canonical_url, params, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
     from_raw = (parsed.get("From") or [""])[0]
     body_text = (parsed.get("Body") or [""])[0]
     profile_name = (parsed.get("ProfileName") or ["Cliente WhatsApp"])[0]
+    normalized_body = body_text.strip().upper()
 
-    if body_text.strip():
-        ingest_twilio_whatsapp_message(db, from_raw=from_raw, body=body_text, profile_name=profile_name)
-        run_full_cycle(db, load_demo=False, crawl_reddit=False)
+    # Nie zamieniaj poleceń rezygnacji w leady. Nie wysyłamy tu żadnych wiadomości
+    # marketingowych ani follow-upów; Twilio zarządza własnym blokowaniem STOP.
+    if normalized_body not in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "SAIR", "PARAR"}:
+        if body_text.strip() and from_raw.startswith("whatsapp:"):
+            ingest_twilio_whatsapp_message(
+                db, from_raw=from_raw, body=body_text, profile_name=profile_name
+            )
 
-    twiml = (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        "<Response><Message>"
-        "Olá! Recebemos seu pedido na ServiceApp. "
-        "Já estamos conectando você com até 3 profissionais avaliados na sua região em São Paulo!"
-        "</Message></Response>"
-    )
+    # Pusta odpowiedź TwiML: webhook wyłącznie odbiera i zapisuje wiadomości.
+    # Nie wysyłamy automatycznych odpowiedzi ani alertów WhatsApp/SMS.
+    twiml = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
     return Response(content=twiml, media_type="application/xml")
 
 
-@app.post("/api/import/whatsapp")
+@app.post("/api/import/whatsapp", dependencies=[Depends(require_admin)])
 def api_import_whatsapp_export(
     group_name: str = Query(default="Vizinhos São Paulo", description="Nazwa grupy WhatsApp"),
     chat_text: str = Body(..., media_type="text/plain", description="Wklejona treść eksportu .txt z grupy WhatsApp"),
@@ -232,7 +269,7 @@ def facebook_webhook_verify(
     raise HTTPException(status_code=403, detail="Invalid Meta webhook verify token")
 
 
-@app.post("/api/webhooks/facebook")
+@app.post("/api/webhooks/facebook", dependencies=[Depends(require_admin)])
 async def facebook_webhook_receive(request: Request) -> Dict[str, Any]:
     """
     Automatyczny odbiór leadów na żywo z Facebooka / Meta (Lead Ads, komentarze na stronie,
@@ -289,7 +326,7 @@ async def facebook_webhook_receive(request: Request) -> Dict[str, Any]:
     return {"received": True, "ingested": len(ingested_ids), "pipeline": cycle}
 
 
-@app.post("/api/providers")
+@app.post("/api/providers", dependencies=[Depends(require_admin)])
 def api_add_provider(prov: ProviderIn) -> Dict[str, Any]:
     import uuid
 
@@ -299,7 +336,7 @@ def api_add_provider(prov: ProviderIn) -> Dict[str, Any]:
     return {"status": "ok", "provider_id": data["provider_id"]}
 
 
-@app.post("/api/run-cycle")
+@app.post("/api/run-cycle", dependencies=[Depends(require_admin)])
 def api_run_cycle(
     load_demo: bool = Query(default=True, description="Załaduj paczkę testową 9 wpisów z São Paulo"),
     crawl_reddit: bool = Query(default=False, description="Pobierz aktualne wpisy z r/saopaulo, r/brasil, r/AskBrazil, r/expats"),
@@ -317,7 +354,7 @@ def api_run_cycle(
     )
 
 
-@app.post("/api/test-gemini")
+@app.post("/api/test-gemini", dependencies=[Depends(require_admin)])
 def api_test_gemini(
     text: str = Query(
         default="Procuro encanador urgente em Pinheiros, São Paulo! Vazamento forte embaixo da pia da cozinha hoje.",
@@ -328,7 +365,7 @@ def api_test_gemini(
     return test_clean_single_text(text)
 
 
-@app.post("/api/send-test-email")
+@app.post("/api/send-test-email", dependencies=[Depends(require_admin)])
 def api_send_test_email(
     to_email: str = Query(..., description="Twój adres e-mail do testu dostarczalności"),
     step: int = Query(default=1, ge=1, le=3, description="Krok sekwencji: 1, 2 lub 3"),
@@ -370,13 +407,13 @@ def api_send_test_email(
     }
 
 
-@app.post("/api/sync-aws-providers")
+@app.post("/api/sync-aws-providers", dependencies=[Depends(require_admin)])
 def api_sync_aws_providers() -> Dict[str, Any]:
     """Synchronizuje bazę usługodawców z Twojego WebService na AWS (SQL Express + Dynamics CRM)."""
     return sync_providers_from_aws_webservice(db)
 
 
-@app.post("/api/discover-providers")
+@app.post("/api/discover-providers", dependencies=[Depends(require_admin)])
 def api_discover_providers(
     profession: str = Query(default="encanador", description="Slug jednego z 5 zawodów"),
     neighborhood: str = Query(default="Pinheiros", description="Dzielnica São Paulo"),
@@ -389,19 +426,19 @@ def api_discover_providers(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
-@app.post("/api/run-followups")
+@app.post("/api/run-followups", dependencies=[Depends(require_admin)])
 def api_run_followups(
     force_test: bool = Query(default=False, description="Wymuś natychmiastowe wysłanie Mail 2 / Mail 3 do testów"),
 ) -> Dict[str, Any]:
     return run_followup_sequence(db, force_test=force_test)
 
 
-@app.get("/api/leads")
+@app.get("/api/leads", dependencies=[Depends(require_admin)])
 def api_list_leads() -> Dict[str, Any]:
     return {"leads": db.fetch_all("SELECT * FROM leads ORDER BY created_at DESC LIMIT 100")}
 
 
-@app.get("/api/emails")
+@app.get("/api/emails", dependencies=[Depends(require_admin)])
 def api_list_emails() -> Dict[str, Any]:
     rows = db.fetch_all(
         """
@@ -426,7 +463,7 @@ def serve_logo() -> Response:
     return Response(content=data, media_type="image/jpeg")
 
 
-@app.get("/api/emails/{email_id}/preview", response_class=HTMLResponse)
+@app.get("/api/emails/{email_id}/preview", response_class=HTMLResponse, dependencies=[Depends(require_admin)])
 def preview_email(email_id: str) -> str:
     row = db.fetch_one("SELECT html_body FROM sent_emails WHERE email_id = ?", (email_id,))
     if not row:

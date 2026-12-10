@@ -441,6 +441,8 @@ class Settings:
     meta_webhook_verify_token: str = os.getenv("META_WEBHOOK_VERIFY_TOKEN", "serviceapp_sp_verify").strip()
     # Optional shared token for syncing leads from GitHub Actions cron -> AWS
     cron_sync_token: str = os.getenv("CRON_SYNC_TOKEN", "").strip()
+    # Required token for private administrative API routes; never expose this publicly.
+    admin_api_token: str = os.getenv("ADMIN_API_TOKEN", "").strip()
     # Optional free/freemium search APIs (Reddit OAuth, Brave Search, Serper.dev)
     reddit_client_id: str = os.getenv("REDDIT_CLIENT_ID", "").strip()
     reddit_client_secret: str = os.getenv("REDDIT_CLIENT_SECRET", "").strip()

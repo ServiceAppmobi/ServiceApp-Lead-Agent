@@ -10,12 +10,19 @@ from app.pipeline import run_followup_sequence, run_full_cycle
 
 
 def _make_temp_db() -> Database:
+    from app.config import settings
+    settings.admin_api_token = "test_admin_token"
     fd, path = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     return Database(db_path=path)
 
 
-def test_full_sao_paulo_5_professions_pipeline() -> None:
+def test_full_sao_paulo_5_professions_pipeline(monkeypatch) -> None:
+    from app.config import settings
+
+    # Testujemy produkcyjny wariant śledzonych linków niezależnie od env CI.
+    monkeypatch.setattr(settings, "public_base_url", "https://leads.serviceapp.mobi")
+    monkeypatch.setattr(settings, "stripe_secret_key", "")
     db = _make_temp_db()
     result = run_full_cycle(db, load_demo=True, crawl_reddit=False)
 
@@ -38,11 +45,13 @@ def test_full_sao_paulo_5_professions_pipeline() -> None:
     assert len(result["emails_sent"]) >= 12
     assert any(s["reason"] == "provider_daily_limit_reached" for s in result["skipped_providers"])
 
-    # Sprawdź, że wszystkie maile zawierają bezpośredni link do mobile.serviceapp.mobi i stopkę wypisania
+    # Publiczne maile używają bezpiecznego endpointu śledzącego; docelowy URL
+    # aplikacji jest zwracany dopiero przez /track/click/{email_id}.
     emails = db.fetch_all("SELECT * FROM sent_emails")
     assert len(emails) == len(result["emails_sent"])
     for e in emails:
-        assert "https://mobile.serviceapp.mobi/" in e["html_body"]
+        assert f"https://leads.serviceapp.mobi/track/click/{e['email_id']}" in e["html_body"]
+        assert "target=download" in e["html_body"]
         assert "127.0.0.1" not in e["html_body"]
         assert "Descadastrar" in e["html_body"] or "descadastrar" in e["html_body"]
         assert "BAIXAR SERVICEAPP" in e["html_body"]
@@ -135,9 +144,9 @@ def test_fastapi_routes_redirect_to_mobile_serviceapp_and_checkout() -> None:
     import app.main as main_mod
 
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
 
-    r_cycle = client.post("/api/run-cycle?load_demo=true")
+    r_cycle = client.post("/api/run-cycle?load_demo=true", headers={"X-Admin-Token": "test_admin_token"})
     assert r_cycle.status_code == 200
     data = r_cycle.json()
     assert len(data["emails_sent"]) >= 12
@@ -188,8 +197,8 @@ def test_stripe_webhook_hmac_and_email_extractor() -> None:
 
     # 2. Test webhooka Stripe z podpisem HMAC-SHA256
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
-    cycle = client.post("/api/run-cycle?load_demo=true").json()
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
+    cycle = client.post("/api/run-cycle?load_demo=true", headers={"X-Admin-Token": "test_admin_token"}).json()
     lead_id = cycle["emails_sent"][0]["lead_id"]
 
     secret = "whsec_test_secret_sp"
@@ -253,14 +262,34 @@ def test_aws_dynamics_crm_payload_normalization() -> None:
 def test_send_test_email_endpoint_safe_without_keys() -> None:
     from fastapi.testclient import TestClient
     import app.main as main_mod
+    from app.config import settings
 
-    client = TestClient(main_mod.app)
-    r = client.post("/api/send-test-email?to_email=test@serviceapp.mobi&step=1")
+    settings.admin_api_token = "test_admin_token"
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
+    r = client.post("/api/send-test-email?to_email=test@serviceapp.mobi&step=1", headers={"X-Admin-Token": "test_admin_token"})
     assert r.status_code == 200
     body = r.json()
     assert body["to"] == "test@serviceapp.mobi"
     assert body["subject"].startswith("[TESTE]")
     assert body["delivery_mode"] == "dry_run_no_mail_credentials"
+
+
+def test_admin_api_fails_closed_without_configured_token() -> None:
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+    from app.config import settings
+
+    main_mod.db = _make_temp_db()
+    client = TestClient(main_mod.app)
+    previous = settings.admin_api_token
+    try:
+        settings.admin_api_token = ""
+        assert client.get("/api/stats").status_code == 503
+        settings.admin_api_token = "expected-admin-token"
+        assert client.get("/api/stats").status_code == 403
+        assert client.get("/api/stats", headers={"X-Admin-Token": "expected-admin-token"}).status_code == 200
+    finally:
+        settings.admin_api_token = previous
 
 
 def test_stripe_product_id_and_brl_formatting() -> None:
@@ -767,24 +796,51 @@ def test_search_diagnostics_identifies_stale_reddit_archive(monkeypatch) -> None
 
 def test_whatsapp_twilio_webhook_and_group_export() -> None:
     from fastapi.testclient import TestClient
+    from twilio.request_validator import RequestValidator
     import app.main as main_mod
+    from app.config import settings
 
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
+    old_token = settings.twilio_auth_token
+    old_base_url = settings.public_base_url
+    settings.twilio_auth_token = "test_twilio_auth_token"
+    settings.public_base_url = "https://leads.serviceapp.mobi"
+    try:
+        # Podpis poprawny: zapisuje surową wiadomość, ale nie uruchamia pipeline'u.
+        body = "From=whatsapp%3A%2B5511998887766&ProfileName=Carla+Mendes&Body=Procuro+encanador+urgente+em+Pinheiros%2C+S%C3%A3o+Paulo+vazamento+na+pia"
+        url = "https://leads.serviceapp.mobi/api/webhooks/twilio-whatsapp"
+        params = {
+            "From": "whatsapp:+5511998887766",
+            "ProfileName": "Carla Mendes",
+            "Body": "Procuro encanador urgente em Pinheiros, São Paulo vazamento na pia",
+        }
+        signature = RequestValidator(settings.twilio_auth_token).compute_signature(url, params)
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Twilio-Signature": signature,
+        }
+        r_wa = client.post("/api/webhooks/twilio-whatsapp", content=body, headers=headers)
+        assert r_wa.status_code == 200
+        assert "<Response></Response>" in r_wa.text
+        assert "<Message>" not in r_wa.text
+        raw = main_mod.db.fetch_one("SELECT * FROM raw_posts WHERE author_name = 'Carla Mendes'")
+        assert raw is not None
+        assert raw["author_phone"] == "+5511998887766"
+        assert main_mod.db.fetch_one("SELECT COUNT(*) AS c FROM leads")["c"] == 0
 
-    # 1. Przychodząca wiadomość Twilio WhatsApp (z prawdziwym numerem telefonu klienta!)
-    r_wa = client.post(
-        "/api/webhooks/twilio-whatsapp",
-        content="From=whatsapp%3A%2B5511998887766&ProfileName=Carla+Mendes&Body=Procuro+encanador+urgente+em+Pinheiros%2C+S%C3%A3o+Paulo+vazamento+na+pia",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    assert r_wa.status_code == 200
-    assert "<Response><Message>" in r_wa.text
-    lead = main_mod.db.fetch_one("SELECT * FROM leads WHERE author_name = 'Carla Mendes'")
-    assert lead is not None
-    assert lead["author_phone"] == "+5511998887766"
-    assert lead["service_category"] == "encanador"
-    assert lead["status"] == "sent"
+        # Niepoprawny podpis -> 403 i brak zapisu.
+        bad_headers = {**headers, "X-Twilio-Signature": "invalid"}
+        bad = client.post(
+            "/api/webhooks/twilio-whatsapp",
+            content="From=whatsapp%3A%2B5511990000000&ProfileName=Fake&Body=spam",
+            headers=bad_headers,
+        )
+        assert bad.status_code == 403
+        assert main_mod.db.fetch_one("SELECT COUNT(*) AS c FROM raw_posts")["c"] == 1
+    finally:
+        settings.twilio_auth_token = old_token
+        settings.public_base_url = old_base_url
 
     # 2. Import eksportu grupy WhatsApp (.txt) — pogaduszki odrzucone, zlecenie elektryka przechodzi
     sample_export = (
@@ -795,14 +851,17 @@ def test_whatsapp_twilio_webhook_and_group_export() -> None:
     r_imp = client.post(
         "/api/import/whatsapp?group_name=Vizinhos+Moema",
         content=sample_export,
-        headers={"Content-Type": "text/plain"},
+        headers={"Content-Type": "text/plain", "X-Admin-Token": "test_admin_token"},
     )
     assert r_imp.status_code == 200
     data = r_imp.json()
     assert data["import"]["total_messages_parsed"] == 3
     assert data["import"]["chatter_ignored"] == 2
     assert data["import"]["service_requests_ingested"] == 1
-    assert data["pipeline"]["approved_leads"] == 1
+    # Pipeline przetwarza również wcześniejszą, poprawnie podpisaną wiadomość
+    # webhookową zapisaną jako raw_post; sam webhook nie uruchomił pipeline.
+    assert data["pipeline"]["approved_leads"] == 2
+    assert data["pipeline"]["cleaned_leads"] == 2
 
 
 def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
@@ -811,7 +870,7 @@ def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
     from app.config import settings
 
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
 
     # 1. Meta GET verification challenge
     r_ver = client.get(
@@ -837,7 +896,7 @@ def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
             }
         ]
     }
-    r_post = client.post("/api/webhooks/facebook", json=fb_payload)
+    r_post = client.post("/api/webhooks/facebook", json=fb_payload, headers={"X-Admin-Token": "test_admin_token"})
     assert r_post.status_code == 200
     body = r_post.json()
     assert body["ingested"] == 1
@@ -869,7 +928,7 @@ def test_word_truncation_and_prod_no_fake_seed_and_sync_lead() -> None:
 
     # 3. POST /api/sync/lead stores GitHub Actions lead in AWS DB for /buy and /success
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
     sync_payload = {
         "lead_id": "lead_gh_sync_1",
         "raw_post_id": "raw_gh_sync_1",
@@ -883,9 +942,9 @@ def test_word_truncation_and_prod_no_fake_seed_and_sync_lead() -> None:
         "status": "sent",
     }
     prev_token = settings.cron_sync_token
-    settings.cron_sync_token = ""
+    settings.cron_sync_token = "test_sync_token"
     try:
-        r_sync = client.post("/api/sync/lead", json=sync_payload)
+        r_sync = client.post("/api/sync/lead", json=sync_payload, headers={"X-Sync-Token": "test_sync_token"})
         assert r_sync.status_code == 200
         assert r_sync.json()["synced"] is True
     finally:
@@ -907,7 +966,7 @@ def test_sync_lead_requires_cron_sync_token() -> None:
     from app.config import settings
 
     main_mod.db = _make_temp_db()
-    client = TestClient(main_mod.app)
+    client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
     payload = {
         "lead_id": "lead_sync_auth_1",
         "raw_post_id": "raw_sync_auth_1",
@@ -924,6 +983,10 @@ def test_sync_lead_requires_cron_sync_token() -> None:
     prev_token = settings.cron_sync_token
     settings.cron_sync_token = "test_secret_sync_token_123"
     try:
+        settings.cron_sync_token = ""
+        r_unconfigured = client.post("/api/sync/lead", json=payload)
+        assert r_unconfigured.status_code == 503
+        settings.cron_sync_token = "test_secret_sync_token_123"
         r_missing = client.post("/api/sync/lead", json=payload)
         assert r_missing.status_code == 403
 
