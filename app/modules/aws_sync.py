@@ -142,6 +142,8 @@ def sync_providers_from_aws_webservice(db: Database) -> Dict[str, Any]:
     Read provider records only from a separately approved HTTPS read-only endpoint.
     This remains inactive until endpoint and dedicated credential are configured.
     """
+    if not settings.enable_aws_provider_sync:
+        return {"status": "disabled_by_feature_flag", "synced": 0}
     if not settings.aws_providers_api_url:
         return {"status": "skipped_not_configured", "synced": 0}
     if not settings.aws_providers_api_url.lower().startswith("https://"):
