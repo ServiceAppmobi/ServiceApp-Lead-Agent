@@ -55,3 +55,12 @@ Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kl
 - `GET /healthz` jest prostym health checkiem dla AWS Elastic Beanstalk / load balancera.
 - AWS Elastic Beanstalk może uruchomić aplikację przez `Procfile`; przed wdrożeniem produkcyjnym trzeba skonfigurować trwałe współdzielone miejsce dla `DATABASE_PATH` (np. EFS) i ustawić sekrety w konfiguracji środowiska AWS. Nie wolno polegać na lokalnym dysku instancji jako trwałej bazie.
 - Nie włączaj `ENABLE_TWILIO_ALERTS` ani automatycznego pipeline'u bez osobnego przeglądu zgód, rezygnacji, szablonów WhatsApp i limitów wysyłki.
+
+
+## Private API access
+
+- All operational API routes and endpoints exposing lead/provider/email data require the `X-Admin-Token` header.
+- Configure a long, random `ADMIN_API_TOKEN` only in the AWS environment secret configuration. If it is absent, these routes return HTTP 503; an incorrect token returns HTTP 403.
+- The GitHub Actions -> application lead-sync endpoint separately requires `CRON_SYNC_TOKEN` in both GitHub Actions secrets and the AWS environment. If it is missing, sync fails closed with HTTP 503.
+- Keep the Twilio webhook and Stripe webhook as their own signature-verified public entry points. The Facebook POST receiver is admin-protected until a proper Meta signature-validation implementation is added.
+- Never put either token in source control, Docker build context, URLs, or chat messages.
