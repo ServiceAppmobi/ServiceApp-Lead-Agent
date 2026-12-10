@@ -17,7 +17,12 @@ def _make_temp_db() -> Database:
     return Database(db_path=path)
 
 
-def test_full_sao_paulo_5_professions_pipeline() -> None:
+def test_full_sao_paulo_5_professions_pipeline(monkeypatch) -> None:
+    from app.config import settings
+
+    # Testujemy produkcyjny wariant śledzonych linków niezależnie od env CI.
+    monkeypatch.setattr(settings, "public_base_url", "https://leads.serviceapp.mobi")
+    monkeypatch.setattr(settings, "stripe_secret_key", "")
     db = _make_temp_db()
     result = run_full_cycle(db, load_demo=True, crawl_reddit=False)
 
@@ -40,11 +45,13 @@ def test_full_sao_paulo_5_professions_pipeline() -> None:
     assert len(result["emails_sent"]) >= 12
     assert any(s["reason"] == "provider_daily_limit_reached" for s in result["skipped_providers"])
 
-    # Sprawdź, że wszystkie maile zawierają bezpośredni link do mobile.serviceapp.mobi i stopkę wypisania
+    # Publiczne maile używają bezpiecznego endpointu śledzącego; docelowy URL
+    # aplikacji jest zwracany dopiero przez /track/click/{email_id}.
     emails = db.fetch_all("SELECT * FROM sent_emails")
     assert len(emails) == len(result["emails_sent"])
     for e in emails:
-        assert "https://mobile.serviceapp.mobi/" in e["html_body"]
+        assert f"https://leads.serviceapp.mobi/track/click/{e['email_id']}" in e["html_body"]
+        assert "target=download" in e["html_body"]
         assert "127.0.0.1" not in e["html_body"]
         assert "Descadastrar" in e["html_body"] or "descadastrar" in e["html_body"]
         assert "BAIXAR SERVICEAPP" in e["html_body"]
@@ -850,7 +857,10 @@ def test_whatsapp_twilio_webhook_and_group_export() -> None:
     assert data["import"]["total_messages_parsed"] == 3
     assert data["import"]["chatter_ignored"] == 2
     assert data["import"]["service_requests_ingested"] == 1
-    assert data["pipeline"]["approved_leads"] == 1
+    # Pipeline przetwarza również wcześniejszą, poprawnie podpisaną wiadomość
+    # webhookową zapisaną jako raw_post; sam webhook nie uruchomił pipeline.
+    assert data["pipeline"]["approved_leads"] == 2
+    assert data["pipeline"]["cleaned_leads"] == 2
 
 
 def test_facebook_meta_webhook_verify_and_auto_ingest() -> None:
