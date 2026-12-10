@@ -7,6 +7,7 @@ from urllib.parse import parse_qs, quote
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from twilio.request_validator import RequestValidator
 
 from app.config import PROFESSIONS, settings
 from app.database import Database, utc_now_iso
@@ -181,30 +182,59 @@ async def api_sync_lead(request: Request) -> Dict[str, Any]:
     return {"synced": True, "lead_id": lead_id}
 
 
+@app.get("/healthz")
+def healthz() -> Dict[str, str]:
+    """Minimalny health check dla load balancera; bez ujawniania danych operacyjnych."""
+    return {"status": "ok"}
+
+
 @app.post("/api/webhooks/twilio-whatsapp")
 async def twilio_whatsapp_webhook(request: Request) -> Response:
     """
-    Oficjalny webhook dla Twojego firmowego Twilio WhatsApp.
-    Odbiera wiadomość klienta (form-urlencoded), zapisuje numer telefonu, uruchamia pipeline
-    i odsyła uprzejmą automatyczną odpowiedź po portugalsku (TwiML XML).
+    Bezpieczny webhook przychodzących wiadomości Twilio WhatsApp.
+    Weryfikuje X-Twilio-Signature na kanonicznym HTTPS URL, zapisuje wiadomość
+    i NIE uruchamia automatycznie pipeline'u ani wysyłki wiadomości.
     """
+    if not settings.twilio_auth_token:
+        raise HTTPException(status_code=503, detail="Twilio webhook is not configured")
+    public_url = settings.public_base_url.rstrip("/")
+    parsed_public_url = urlparse(public_url)
+    if parsed_public_url.scheme != "https" or not parsed_public_url.netloc:
+        raise HTTPException(status_code=503, detail="HTTPS PUBLIC_BASE_URL is required")
+
     raw_body = (await request.body()).decode("utf-8", errors="replace")
-    parsed = parse_qs(raw_body)
+    parsed = parse_qs(raw_body, keep_blank_values=True)
+    params = {key: values[-1] for key, values in parsed.items()}
+    signature = request.headers.get("X-Twilio-Signature", "")
+    canonical_url = f"{public_url}{request.url.path}"
+    if request.url.query:
+        canonical_url = f"{canonical_url}?{request.url.query}"
+
+    validator = RequestValidator(settings.twilio_auth_token)
+    if not signature or not validator.validate(canonical_url, params, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+
     from_raw = (parsed.get("From") or [""])[0]
     body_text = (parsed.get("Body") or [""])[0]
     profile_name = (parsed.get("ProfileName") or ["Cliente WhatsApp"])[0]
+    normalized_body = body_text.strip().upper()
 
-    if body_text.strip():
-        ingest_twilio_whatsapp_message(db, from_raw=from_raw, body=body_text, profile_name=profile_name)
-        run_full_cycle(db, load_demo=False, crawl_reddit=False)
+    # Nie zamieniaj poleceń rezygnacji w leady. Nie wysyłamy tu żadnych wiadomości
+    # marketingowych ani follow-upów; Twilio zarządza własnym blokowaniem STOP.
+    if normalized_body not in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "SAIR", "PARAR"}:
+        if body_text.strip() and from_raw.startswith("whatsapp:"):
+            ingest_twilio_whatsapp_message(
+                db, from_raw=from_raw, body=body_text, profile_name=profile_name
+            )
 
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Message>"
-        "Olá! Recebemos seu pedido na ServiceApp. "
-        "Já estamos conectando você com até 3 profissionais avaliados na sua região em São Paulo!"
+        "Olá! Recebemos sua mensagem na ServiceApp. Nossa equipe vai analisá-la."
         "</Message></Response>"
     )
+    if normalized_body in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "SAIR", "PARAR"}:
+        twiml = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
     return Response(content=twiml, media_type="application/xml")
 
 
