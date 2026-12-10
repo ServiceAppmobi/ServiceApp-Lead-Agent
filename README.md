@@ -64,3 +64,17 @@ Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kl
 - The GitHub Actions -> application lead-sync endpoint separately requires `CRON_SYNC_TOKEN` in both GitHub Actions secrets and the AWS environment. If it is missing, sync fails closed with HTTP 503.
 - Keep the Twilio webhook and Stripe webhook as their own signature-verified public entry points. The Facebook POST receiver is admin-protected until a proper Meta signature-validation implementation is added.
 - Never put either token in source control, Docker build context, URLs, or chat messages.
+
+
+## WhatsApp marketing — consent-gated pilot (Brazil)
+
+The marketing dispatcher is separate from operational alerts and is deliberately inactive by default.
+
+- `POST /api/whatsapp/marketing/consent` (admin token): record an explicit marketing-only opt-in with E.164 phone, capture source, and evidence. Call this only after a real affirmative opt-in has been captured in the app/site; do not infer consent from registration, an inbound support message, or an existing phone number.
+- `POST /api/whatsapp/marketing/send-template` (admin token): sends to one recipient only, requires active marketing consent and a Twilio-approved WhatsApp Content Template SID (`HX...`). Free-form body marketing is not supported.
+- `ENABLE_WHATSAPP_MARKETING=false` and `WHATSAPP_MARKETING_DRY_RUN=true` are the defaults. Both must be deliberately configured for a live test; no bulk campaign endpoint is provided.
+- The production entrypoint `app.marketing_app:app` mounts these routes. The inbound Twilio middleware verifies the signature, deduplicates accepted MessageSid values, and persists STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT/SAIR/PARAR as marketing opt-outs.
+- Opt-out is channel-specific and remains separate from transactional/service messages. Re-consent must be explicitly captured and audited; a START/UNSTOP keyword alone does not grant marketing consent.
+- The SQLite consent tables use the configured `DATABASE_PATH`. Production must use the existing durable shared database location; do not rely on ephemeral instance storage.
+
+This code does not create or submit Meta templates, change Twilio sender configuration, deploy to AWS, or start campaigns. Before launch, add an explicit WhatsApp marketing consent control to the customer/provider UX, define the final Portuguese consent text and privacy notice, submit/approve the appropriate Meta Marketing template, and validate delivery/opt-out behavior with a small internal test.
