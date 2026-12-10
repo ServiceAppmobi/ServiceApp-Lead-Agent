@@ -88,6 +88,7 @@ def init_schema() -> None:
             template_variables TEXT NOT NULL DEFAULT '{}',
             utm_campaign TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'prepared',
+            scheduled_at TEXT,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS whatsapp_marketing_events (
@@ -120,6 +121,8 @@ def init_schema() -> None:
         campaign_columns = {row["name"] for row in conn.execute("PRAGMA table_info(whatsapp_marketing_campaigns)")}
         if "template_variables" not in campaign_columns:
             conn.execute("ALTER TABLE whatsapp_marketing_campaigns ADD COLUMN template_variables TEXT NOT NULL DEFAULT '{}'")
+        if "scheduled_at" not in campaign_columns:
+            conn.execute("ALTER TABLE whatsapp_marketing_campaigns ADD COLUMN scheduled_at TEXT")
         audience_columns = {row["name"] for row in conn.execute("PRAGMA table_info(whatsapp_marketing_audience)")}
         for column, definition in (
             ("phone_country_code", "TEXT NOT NULL DEFAULT ''"),
@@ -278,6 +281,7 @@ class CampaignCreateRequest(BaseModel):
     city: str = Field(default="", max_length=120)
     content_sid: str = Field(min_length=30, max_length=80)
     template_variables: Dict[str, str] = Field(default_factory=dict)
+    scheduled_at: datetime | None = None
 
 
 def _contacted_in_last_24h(conn: sqlite3.Connection, phone: str) -> bool:
@@ -395,12 +399,20 @@ def prepare_campaign(payload: CampaignCreateRequest) -> Dict[str, Any]:
         segment_sql = "role='provider' AND app_registered=0"
     else:
         segment_sql = "app_registered=1"
+    scheduled_at = None
+    status = "prepared"
+    if payload.scheduled_at is not None:
+        if payload.scheduled_at.tzinfo is None:
+            raise HTTPException(status_code=422, detail="scheduled_at must include a timezone")
+        scheduled_at = payload.scheduled_at.astimezone(timezone.utc).isoformat()
+        status = "scheduled"
     with _connect() as conn:
         conn.execute("""
             INSERT INTO whatsapp_marketing_campaigns(
-                campaign_id,name,segment,country,city,content_sid,template_variables,utm_campaign,status,created_at
-            ) VALUES(?,?,?,?,?,?,?,?,'prepared',?)
-        """, (campaign_id, payload.name, payload.segment, payload.country, payload.city, payload.content_sid, json.dumps(payload.template_variables), utm_campaign, now))
+                campaign_id,name,segment,country,city,content_sid,template_variables,utm_campaign,status,scheduled_at,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+        """, (campaign_id, payload.name, payload.segment, payload.country, payload.city, payload.content_sid,
+              json.dumps(payload.template_variables), utm_campaign, status, scheduled_at, now))
         rows = conn.execute(f"""
             SELECT a.contact_id,a.phone_e164
             FROM whatsapp_marketing_audience a
@@ -433,7 +445,8 @@ def prepare_campaign(payload: CampaignCreateRequest) -> Dict[str, Any]:
             "utm_medium": "marketing",
             "utm_campaign": utm_campaign,
         },
-        "status": "prepared",
+        "status": status,
+        "scheduled_at": scheduled_at,
         "message_sent": False,
     }
 
@@ -516,6 +529,31 @@ def campaign_report(campaign_id: str) -> Dict[str, Any]:
             "unique_events": {r["event_type"]: r["unique_contacts"] for r in events},
             "delivered_or_read": delivered, "estimated_meta_cost_brl": estimated_cost,
             "estimated_cost_per_registration_brl": round(estimated_cost / registered, 2) if registered else None}
+
+@router.post("/campaigns/dispatch-due", dependencies=[Depends(_require_admin)])
+def dispatch_due_campaigns(limit: int = 10) -> Dict[str, Any]:
+    """Scheduled runner: only explicitly scheduled campaigns are dispatched, in capped batches."""
+    init_schema()
+    if limit < 1 or limit > 20:
+        raise HTTPException(status_code=422, detail="limit must be between 1 and 20")
+    enabled = os.getenv("ENABLE_WHATSAPP_MARKETING", "false").strip().lower() in {"1", "true", "yes", "on"}
+    dry_run = os.getenv("WHATSAPP_MARKETING_DRY_RUN", "true").strip().lower() not in {"0", "false", "no", "off"}
+    if not enabled or dry_run:
+        return {"automation": "paused", "reason": "marketing sending is disabled or dry-run is active", "campaigns_processed": 0, "message_sent": False}
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect() as conn:
+        due = conn.execute("SELECT campaign_id FROM whatsapp_marketing_campaigns WHERE status='scheduled' AND scheduled_at IS NOT NULL AND scheduled_at<=? ORDER BY scheduled_at LIMIT ?", (now, limit)).fetchall()
+    results = []
+    for item in due:
+        campaign_id = item["campaign_id"]
+        result = dispatch_campaign_batch(campaign_id, batch_size=25)
+        with _connect() as conn:
+            pending = conn.execute("SELECT COUNT(*) AS c FROM whatsapp_marketing_campaign_recipients WHERE campaign_id=? AND status='pending'", (campaign_id,)).fetchone()["c"]
+            if pending == 0:
+                conn.execute("UPDATE whatsapp_marketing_campaigns SET status='completed' WHERE campaign_id=?", (campaign_id,))
+        results.append(result)
+    return {"campaigns_processed": len(results), "results": results, "message_sent": any(x.get("message_sent", False) for x in results)}
+
 
 @router.post("/campaigns/{campaign_id}/dispatch", dependencies=[Depends(_require_admin)])
 def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str, Any]:
