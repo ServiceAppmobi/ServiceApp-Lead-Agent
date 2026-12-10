@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 
 import pytest
 from fastapi import HTTPException
@@ -196,8 +197,8 @@ def test_device_platform_and_english_service_catalogue_are_synced(tmp_path, monk
             """INSERT INTO whatsapp_marketing_crm_records(
                 entity_name,record_id,device_platform,device_platforms,provided_services,
                 provided_service_ids,app_registered,updated_at
-            ) VALUES('lead','lead-1','iOS','[""iOS""]','[]','[]',0,?)""",
-            (wa._now(),),
+            ) VALUES('lead','lead-1','iOS',?,'[]','[]',0,?)""",
+            (json.dumps(["iOS"]), wa._now()),
         )
         lead = conn.execute(
             "SELECT entity_name,device_platform FROM whatsapp_marketing_crm_records WHERE record_id='lead-1'"
