@@ -64,6 +64,7 @@ def init_schema() -> None:
         CREATE TABLE IF NOT EXISTS whatsapp_marketing_audience (
             contact_id TEXT PRIMARY KEY,
             phone_e164 TEXT NOT NULL UNIQUE,
+            phone_country_code TEXT NOT NULL DEFAULT '',
             first_name TEXT NOT NULL DEFAULT '',
             role TEXT NOT NULL DEFAULT 'customer',
             country TEXT NOT NULL DEFAULT '',
@@ -71,6 +72,8 @@ def init_schema() -> None:
             app_installed INTEGER NOT NULL DEFAULT 0,
             app_registered INTEGER NOT NULL DEFAULT 0,
             source TEXT NOT NULL DEFAULT 'crm_sync',
+            whatsapp_campaign_status TEXT NOT NULL DEFAULT 'not_contacted',
+            last_whatsapp_campaign TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_wa_audience_segment ON whatsapp_marketing_audience(country,city,role,app_registered);
@@ -116,6 +119,14 @@ def init_schema() -> None:
         campaign_columns = {row["name"] for row in conn.execute("PRAGMA table_info(whatsapp_marketing_campaigns)")}
         if "template_variables" not in campaign_columns:
             conn.execute("ALTER TABLE whatsapp_marketing_campaigns ADD COLUMN template_variables TEXT NOT NULL DEFAULT '{}'")
+        audience_columns = {row["name"] for row in conn.execute("PRAGMA table_info(whatsapp_marketing_audience)")}
+        for column, definition in (
+            ("phone_country_code", "TEXT NOT NULL DEFAULT ''"),
+            ("whatsapp_campaign_status", "TEXT NOT NULL DEFAULT 'not_contacted'"),
+            ("last_whatsapp_campaign", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in audience_columns:
+                conn.execute(f"ALTER TABLE whatsapp_marketing_audience ADD COLUMN {column} {definition}")
 
 
 def _require_admin(request: Request) -> None:
@@ -292,14 +303,15 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
                 continue
             conn.execute("""
                 INSERT INTO whatsapp_marketing_audience(
-                    contact_id,phone_e164,first_name,role,country,city,app_installed,app_registered,source,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?)
+                    contact_id,phone_e164,phone_country_code,first_name,role,country,city,app_installed,app_registered,source,updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(contact_id) DO UPDATE SET
-                    phone_e164=excluded.phone_e164,first_name=excluded.first_name,role=excluded.role,
-                    country=excluded.country,city=excluded.city,app_installed=excluded.app_installed,
-                    app_registered=excluded.app_registered,source=excluded.source,updated_at=excluded.updated_at
+                    phone_e164=excluded.phone_e164,phone_country_code=excluded.phone_country_code,
+                    first_name=excluded.first_name,role=excluded.role,country=excluded.country,city=excluded.city,
+                    app_installed=excluded.app_installed,app_registered=excluded.app_registered,
+                    source=excluded.source,updated_at=excluded.updated_at
             """, (
-                contact.contact_id, phone, contact.first_name, contact.role,
+                contact.contact_id, phone, phone[1:3] if phone.startswith('+') else '', contact.first_name, contact.role,
                 contact.country, contact.city, int(contact.app_installed),
                 int(contact.app_registered), payload.source, now,
             ))
@@ -501,6 +513,7 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
                 conn.execute("""
                     UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE campaign_id=? AND phone_e164=?
                 """, (status, campaign_id, recipient["phone_e164"]))
+                conn.execute("UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status=?,last_whatsapp_campaign=?,updated_at=? WHERE phone_e164=?", (status, campaign_id, now, recipient["phone_e164"]))
                 conn.execute("""
                     INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,created_at)
                     VALUES(?,?,?,?)
@@ -525,6 +538,7 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
             "To": f"whatsapp:{phone}",
             "ContentSid": campaign["content_sid"],
             "ContentVariables": json.dumps({key: _campaign_personalized_value(value, campaign_id, phone, campaign["utm_campaign"]) for key, value in json.loads(campaign["template_variables"] or "{}").items()}, separators=(",", ":")),
+            "StatusCallback": settings.public_base_url + "/api/whatsapp/marketing/status",
         }
         try:
             response = httpx.post(url, auth=(settings.twilio_account_sid, settings.twilio_auth_token), data=data, timeout=15.0)
@@ -540,6 +554,7 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
                     INSERT INTO whatsapp_marketing_sends(phone_e164,content_sid,status,twilio_sid,created_at)
                     VALUES(?,?,'submitted',?,?)
                 """, (phone, campaign["content_sid"], sid, now))
+                conn.execute("UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status='submitted',last_whatsapp_campaign=?,updated_at=? WHERE phone_e164=?", (campaign_id, now, phone))
             sent += 1
         except Exception as exc:
             with _connect() as conn:
@@ -549,3 +564,26 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
                 """, (str(exc)[:500], campaign_id, phone))
             failed += 1
     return {"campaign_id": campaign_id, "submitted": sent, "failed": failed, "message_sent": sent > 0}
+
+@router.post("/status")
+async def twilio_marketing_status(request: Request) -> Dict[str, Any]:
+    if not settings.twilio_auth_token:
+        raise HTTPException(status_code=503, detail="Twilio status callback is not configured")
+    raw = await request.body()
+    parsed = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+    params = {key: values[-1] for key, values in parsed.items()}
+    signature = request.headers.get("X-Twilio-Signature", "")
+    url = settings.public_base_url.rstrip("/") + request.url.path
+    if request.url.query:
+        url += "?" + request.url.query
+    from twilio.request_validator import RequestValidator
+    if not signature or not RequestValidator(settings.twilio_auth_token).validate(url, params, signature):
+        raise HTTPException(status_code=403, detail="Invalid Twilio signature")
+    sid = params.get("MessageSid", "")
+    status = params.get("MessageStatus", "").lower()
+    if not sid or status not in {"queued", "accepted", "sending", "sent", "delivered", "read", "failed", "undelivered"}:
+        raise HTTPException(status_code=400, detail="Invalid Twilio status callback")
+    with _connect() as conn:
+        conn.execute("UPDATE whatsapp_marketing_sends SET status=? WHERE twilio_sid=?", (status, sid))
+        conn.execute("UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE twilio_sid=?", (status, sid))
+    return {"updated": True, "message_status": status}
