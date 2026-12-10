@@ -1,151 +1,171 @@
 from __future__ import annotations
 
-import hashlib
+import math
+import re
 from typing import Any, Dict, List
 
 import httpx
 
-from app.config import (
-    PROFESSIONS,
-    SAO_PAULO_AREA_CITIES,
-    SAO_PAULO_NEIGHBORHOODS,
-    find_service_area_city,
-    settings,
-)
+from app.config import PROFESSIONS, find_service_area_city, settings
 from app.database import Database
 
 
 def _auth_headers() -> Dict[str, str]:
-    headers: Dict[str, str] = {"Accept": "application/json", "Content-Type": "application/json"}
-    if settings.aws_providers_api_key:
-        if settings.aws_auth_header.lower() == "authorization":
-            val = settings.aws_providers_api_key
-            headers["Authorization"] = val if val.lower().startswith("bearer ") else f"Bearer {val}"
-        else:
-            headers[settings.aws_auth_header] = settings.aws_providers_api_key
+    """Build credentials only for a separately configured integration identity."""
+    if not settings.aws_providers_api_key:
+        raise RuntimeError("Dedicated read-only WebService credential is not configured")
+    header_name = settings.aws_auth_header.strip()
+    if not header_name or header_name.lower() in {"host", "content-length"}:
+        raise RuntimeError("Invalid WebService authentication header")
+    headers: Dict[str, str] = {"Accept": "application/json", header_name: settings.aws_providers_api_key}
     return headers
 
 
 def _extract_items(payload: Any) -> List[Dict[str, Any]]:
-    """Obsługuje różne formaty REST / ASP.NET / Dynamics CRM OData."""
+    """Accept only known list envelopes; malformed payloads fail closed."""
     if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("value", "providers", "data", "items", "d", "results"):
-            if isinstance(payload.get(key), list):
-                return payload[key]
-    return []
+        items = payload
+    elif isinstance(payload, dict):
+        items = next(
+            (payload[key] for key in ("value", "providers", "data", "items", "d", "results")
+             if isinstance(payload.get(key), list)),
+            None,
+        )
+        if items is None:
+            raise ValueError("WebService response does not contain a provider list")
+    else:
+        raise ValueError("WebService response must be a JSON list or object envelope")
+    if any(not isinstance(item, dict) for item in items):
+        raise ValueError("WebService provider list contains a non-object record")
+    return items
 
 
-def _first_str(item: Dict[str, Any], *keys: str, default: str = "") -> str:
-    for k in keys:
-        val = item.get(k)
-        if val is not None and str(val).strip():
-            return str(val).strip()
-    return default
+def _first_str(item: Dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = item.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
 
 
 def _normalize_category(raw_cat: str) -> str:
-    low = raw_cat.lower().strip()
+    low = raw_cat.casefold().strip()
     if low in PROFESSIONS:
         return low
     for slug, cfg in PROFESSIONS.items():
-        if slug in low or cfg.label_pt.lower() in low or cfg.label_pl.lower() in low:
+        if low in {cfg.label_pt.casefold(), cfg.label_pl.casefold()}:
             return slug
-    return low or "marido_de_aluguel"
+    raise ValueError("Provider has no recognized canonical service category")
+
+
+def _required_coordinate(item: Dict[str, Any], *keys: str) -> float:
+    raw = next((item[key] for key in keys if item.get(key) is not None and str(item[key]).strip()), None)
+    if raw is None:
+        raise ValueError("Provider is missing an explicit coordinate")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError("Provider coordinate is not numeric") from None
+    if not math.isfinite(value):
+        raise ValueError("Provider coordinate is not finite")
+    return value
+
+
+def _as_bool(value: Any, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().casefold()
+        if normalized in {"true", "1", "yes"}:
+            return True
+        if normalized in {"false", "0", "no"}:
+            return False
+    raise ValueError("Provider boolean field has an unsupported value")
 
 
 def normalize_aws_provider(item: Dict[str, Any]) -> Dict[str, Any]:
-    """Mapuje rekord z AWS SQL Express / Microsoft Dynamics CRM na format tabeli `providers`."""
+    """
+    Strictly map a verified provider response into the agent's local provider shape.
+    Missing identity, service, city, or coordinates are rejected instead of guessed.
+    """
+    pid = _first_str(item, "provider_id", "id", "Id", "contactid", "accountid")
+    if not pid:
+        raise ValueError("Provider is missing a stable CRM provider ID")
+
     email = _first_str(item, "email", "Email", "emailaddress1", "EmailAddress1").lower()
-    neighborhood = _first_str(
-        item, "neighborhood", "Neighborhood", "bairro", "Bairro", "address1_line2", "Address1_Line2", default="Centro"
-    )
-    city_raw = _first_str(
-        item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City", default="São Paulo"
-    )
-    city = find_service_area_city(city_raw) or city_raw
-    if city == "São Paulo":
-        default_lat, default_lng = SAO_PAULO_NEIGHBORHOODS.get(
-            neighborhood, SAO_PAULO_NEIGHBORHOODS["Centro"]
-        )
-    else:
-        default_lat, default_lng = SAO_PAULO_AREA_CITIES.get(
-            city, SAO_PAULO_NEIGHBORHOODS["Centro"]
-        )
-    pid = _first_str(
-        item, "provider_id", "id", "Id", "contactid", "accountid",
-        default=f"aws_{hashlib.sha256(email.encode()).hexdigest()[:10]}" if email else "",
-    )
+    if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        raise ValueError("Provider is missing a valid email address required by the local schema")
+
     raw_cat = _first_str(
         item, "service_category", "category", "Category", "specialty", "Specialty", "profissao", "Profissao"
     )
-    lat_raw = item.get("lat") or item.get("Lat") or item.get("latitude") or item.get("Latitude") or item.get("address1_latitude")
-    lng_raw = item.get("lng") or item.get("Lng") or item.get("longitude") or item.get("Longitude") or item.get("address1_longitude")
+    category = _normalize_category(raw_cat)
 
-    langs = item.get("languages") or item.get("Languages") or ["pt"]
-    if isinstance(langs, str):
-        langs = [x.strip().lower() for x in langs.split(",") if x.strip()]
+    city_raw = _first_str(item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City")
+    city = find_service_area_city(city_raw)
+    if not city:
+        raise ValueError("Provider city is missing or outside the configured service area")
+
+    lat = _required_coordinate(item, "lat", "Lat", "latitude", "Latitude", "address1_latitude")
+    lng = _required_coordinate(item, "lng", "Lng", "longitude", "Longitude", "address1_longitude")
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise ValueError("Provider coordinates are outside valid latitude/longitude ranges")
+
+    languages = item.get("languages", item.get("Languages", ["pt"]))
+    if isinstance(languages, str):
+        languages = [part.strip().lower() for part in languages.split(",") if part.strip()]
+    if not isinstance(languages, list) or any(not isinstance(part, str) or not part.strip() for part in languages):
+        raise ValueError("Provider languages must be a list of non-empty strings")
 
     return {
         "provider_id": pid,
-        "name": _first_str(item, "name", "Name", "fullname", "FullName", "company_name", default="Profissional SP"),
+        "name": _first_str(item, "name", "Name", "fullname", "FullName", "company_name") or email,
         "email": email,
         "phone": _first_str(item, "phone", "Phone", "telephone1", "Telephone1", "mobilephone", "MobilePhone"),
-        "service_category": _normalize_category(raw_cat),
+        "service_category": category,
         "city": city,
-        "neighborhood": neighborhood,
-        "lat": float(lat_raw) if lat_raw is not None else default_lat,
-        "lng": float(lng_raw) if lng_raw is not None else default_lng,
-        "languages": langs or ["pt"],
-        "has_serviceapp": bool(item.get("has_serviceapp", True)),
+        "neighborhood": _first_str(item, "neighborhood", "Neighborhood", "bairro", "Bairro", "address1_line2", "Address1_Line2"),
+        "lat": lat,
+        "lng": lng,
+        "languages": languages or ["pt"],
+        "has_serviceapp": _as_bool(item.get("has_serviceapp"), default=False),
         "source": "aws_dynamics_crm",
     }
 
 
 def sync_providers_from_aws_webservice(db: Database) -> Dict[str, Any]:
     """
-    Pobiera bazę usługodawców z Twojego WebService na AWS (SQL Express + Dynamics CRM)
-    i zapisuje w lokalnej tabeli `providers` Agenta.
+    Read provider records only from a separately approved HTTPS read-only endpoint.
+    This remains inactive until endpoint and dedicated credential are configured.
     """
     if not settings.aws_providers_api_url:
-        return {
-            "status": "skipped_not_configured",
-            "message": "Ustaw AWS_PROVIDERS_API_URL w .env lub GitHub Secrets, aby zsynchronizować usługodawców z AWS SQL Express / Dynamics CRM.",
-            "synced": 0,
-        }
+        return {"status": "skipped_not_configured", "synced": 0}
+    if not settings.aws_providers_api_url.lower().startswith("https://"):
+        return {"status": "blocked_non_https", "synced": 0}
+    headers = _auth_headers()
 
-    resp = httpx.get(settings.aws_providers_api_url, headers=_auth_headers(), timeout=15.0)
+    resp = httpx.get(settings.aws_providers_api_url, headers=headers, timeout=15.0)
     resp.raise_for_status()
     items = _extract_items(resp.json())
 
     synced = 0
+    rejected = 0
     for item in items:
-        normalized = normalize_aws_provider(item)
-        if not normalized["email"]:
+        try:
+            normalized = normalize_aws_provider(item)
+        except ValueError:
+            rejected += 1
             continue
         db.upsert_provider(normalized)
         synced += 1
 
-    return {"status": "ok", "synced": synced, "total_received": len(items)}
+    return {"status": "ok", "synced": synced, "rejected": rejected, "total_received": len(items)}
 
 
 def push_event_to_aws_webservice(event_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Wysyła zdarzenie (lead_sold, provider_clicked_download, new_provider_discovered)
-    do Twojego WebService na AWS, aby zaktualizować SQL Express / Dynamics CRM.
-    """
-    if settings.dry_run or not settings.aws_providers_api_url:
-        return {"status": "dry_run_or_not_configured", "event_type": event_type}
-
-    try:
-        resp = httpx.post(
-            f"{settings.aws_providers_api_url}/events",
-            headers=_auth_headers(),
-            json={"event_type": event_type, "data": data},
-            timeout=10.0,
-        )
-        resp.raise_for_status()
-        return {"status": "sent", "event_type": event_type}
-    except Exception as exc:
-        return {"status": "error", "event_type": event_type, "detail": str(exc)}
+    """CRM write-back is intentionally disabled: no approved write endpoint exists."""
+    return {"status": "blocked_no_approved_write_endpoint", "event_type": event_type}
