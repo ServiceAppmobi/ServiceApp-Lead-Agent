@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import re
 import uuid
@@ -80,9 +81,18 @@ def init_schema() -> None:
             country TEXT NOT NULL DEFAULT '',
             city TEXT NOT NULL DEFAULT '',
             content_sid TEXT NOT NULL,
+            template_variables TEXT NOT NULL DEFAULT '{}',
             utm_campaign TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'prepared',
             created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS whatsapp_marketing_events (
+            event_id TEXT PRIMARY KEY,
+            campaign_id TEXT NOT NULL,
+            phone_e164 TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            event_value TEXT NOT NULL DEFAULT '',
+            occurred_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS whatsapp_marketing_campaign_recipients (
             campaign_id TEXT NOT NULL,
@@ -103,6 +113,9 @@ def init_schema() -> None:
             created_at TEXT NOT NULL
         );
         """)
+        campaign_columns = {row["name"] for row in conn.execute("PRAGMA table_info(whatsapp_marketing_campaigns)")}
+        if "template_variables" not in campaign_columns:
+            conn.execute("ALTER TABLE whatsapp_marketing_campaigns ADD COLUMN template_variables TEXT NOT NULL DEFAULT '{}'")
 
 
 def _require_admin(request: Request) -> None:
@@ -251,6 +264,7 @@ class CampaignCreateRequest(BaseModel):
     country: str = Field(default="Brasil", max_length=100)
     city: str = Field(default="", max_length=120)
     content_sid: str = Field(min_length=30, max_length=80)
+    template_variables: Dict[str, str] = Field(default_factory=dict)
 
 
 def _active_consent(conn: sqlite3.Connection, phone: str) -> bool:
@@ -329,9 +343,9 @@ def prepare_campaign(payload: CampaignCreateRequest) -> Dict[str, Any]:
     with _connect() as conn:
         conn.execute("""
             INSERT INTO whatsapp_marketing_campaigns(
-                campaign_id,name,segment,country,city,content_sid,utm_campaign,status,created_at
-            ) VALUES(?,?,?,?,?,?,?,'prepared',?)
-        """, (campaign_id, payload.name, payload.segment, payload.country, payload.city, payload.content_sid, utm_campaign, now))
+                campaign_id,name,segment,country,city,content_sid,template_variables,utm_campaign,status,created_at
+            ) VALUES(?,?,?,?,?,?,?,?,'prepared',?)
+        """, (campaign_id, payload.name, payload.segment, payload.country, payload.city, payload.content_sid, json.dumps(payload.template_variables), utm_campaign, now))
         rows = conn.execute(f"""
             SELECT a.contact_id,a.phone_e164
             FROM whatsapp_marketing_audience a
@@ -397,6 +411,52 @@ def preview_campaign(campaign_id: str) -> Dict[str, Any]:
         "remaining_safety_capacity": max(0, 250 - daily),
     }
 
+
+def _campaign_personalized_value(value: str, campaign_id: str, phone: str, utm_campaign: str) -> str:
+    with _connect() as conn:
+        row = conn.execute("""
+            SELECT a.first_name,a.city FROM whatsapp_marketing_audience a
+            JOIN whatsapp_marketing_campaign_recipients r ON r.contact_id=a.contact_id
+            WHERE r.campaign_id=? AND r.phone_e164=?
+        """, (campaign_id, phone)).fetchone()
+    first_name = row["first_name"] if row else ""
+    city = row["city"] if row else ""
+    from urllib.parse import urlencode
+    tracked_url = settings.serviceapp_download_url + "?" + urlencode({
+        "utm_source": "whatsapp", "utm_medium": "marketing", "utm_campaign": utm_campaign
+    })
+    return value.replace("{{first_name}}", first_name).replace("{{city}}", city).replace("{{download_url}}", tracked_url)
+
+
+@router.post("/campaigns/{campaign_id}/event", dependencies=[Depends(_require_admin)])
+def record_campaign_event(campaign_id: str, phone: str, event_type: str, event_value: str = "") -> Dict[str, Any]:
+    allowed = {"delivered", "read", "clicked", "app_installed", "app_registered", "lead_successful"}
+    if event_type not in allowed:
+        raise HTTPException(status_code=422, detail="Unsupported campaign event")
+    normalized_phone = normalize_phone(phone)
+    event_id = str(uuid.uuid4())
+    with _connect() as conn:
+        exists = conn.execute("SELECT 1 FROM whatsapp_marketing_campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        conn.execute("INSERT INTO whatsapp_marketing_events(event_id,campaign_id,phone_e164,event_type,event_value,occurred_at) VALUES(?,?,?,?,?,?)",
+                     (event_id, campaign_id, normalized_phone, event_type, event_value[:500], _now()))
+        if event_type in {"app_installed", "app_registered"}:
+            column = "app_installed" if event_type == "app_installed" else "app_registered"
+            conn.execute(f"UPDATE whatsapp_marketing_audience SET {column}=1,updated_at=? WHERE phone_e164=?", (_now(), normalized_phone))
+    return {"recorded": True, "event_id": event_id, "event_type": event_type}
+
+
+@router.get("/campaigns/{campaign_id}/report", dependencies=[Depends(_require_admin)])
+def campaign_report(campaign_id: str) -> Dict[str, Any]:
+    with _connect() as conn:
+        campaign = conn.execute("SELECT * FROM whatsapp_marketing_campaigns WHERE campaign_id=?", (campaign_id,)).fetchone()
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        sends = conn.execute("SELECT status,COUNT(*) AS count FROM whatsapp_marketing_campaign_recipients WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
+        events = conn.execute("SELECT event_type,COUNT(DISTINCT phone_e164) AS unique_contacts FROM whatsapp_marketing_events WHERE campaign_id=? GROUP BY event_type", (campaign_id,)).fetchall()
+    return {"campaign": dict(campaign), "recipient_status": {r["status"]: r["count"] for r in sends},
+            "unique_events": {r["event_type"]: r["unique_contacts"] for r in events}}
 
 @router.post("/campaigns/{campaign_id}/dispatch", dependencies=[Depends(_require_admin)])
 def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str, Any]:
@@ -464,7 +524,7 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
             "From": settings.twilio_whatsapp_from if settings.twilio_whatsapp_from.startswith("whatsapp:") else f"whatsapp:{settings.twilio_whatsapp_from}",
             "To": f"whatsapp:{phone}",
             "ContentSid": campaign["content_sid"],
-            "ContentVariables": "{}",
+            "ContentVariables": json.dumps({key: _campaign_personalized_value(value, campaign_id, phone, campaign["utm_campaign"]) for key, value in json.loads(campaign["template_variables"] or "{}").items()}, separators=(",", ":")),
         }
         try:
             response = httpx.post(url, auth=(settings.twilio_account_sid, settings.twilio_auth_token), data=data, timeout=15.0)
