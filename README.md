@@ -111,3 +111,5 @@ The CRM export endpoint only exports existing registered ServiceApp customers an
 - Lead platform is populated only from a linked Contact or an exact phone-digit match to a Contact. Otherwise it remains `Unknown`.
 - Provider service names are imported only from the English service catalogue translation (`new_Jezyk=100000001`); stable Subject IDs are retained for reconciliation.
 - WhatsApp marketing consent is still never inferred from device platform, CRM presence, or phone number.
+
+- The separate `.github/workflows/dynamics-crm-audience-sync.yml` workflow refreshes the full Dynamics Contact/Lead mirror and reconciles provider service links every six hours, plus on manual dispatch. It uses the same existing Agent URL/admin-token GitHub secrets; no new infrastructure is required.
