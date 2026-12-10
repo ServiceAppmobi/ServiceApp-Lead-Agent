@@ -333,6 +333,7 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
     imported = 0
     consented = 0
     skipped = 0
+    duplicate_phone_skipped = 0
     now = _now()
     with _connect() as conn:
         for contact in payload.contacts:
@@ -341,25 +342,30 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
             except HTTPException:
                 skipped += 1
                 continue
-            conn.execute("""
-                INSERT INTO whatsapp_marketing_audience(
-                    contact_id,phone_e164,phone_country_code,first_name,role,country,city,app_installed,app_registered,
-                    device_platform,provided_services,provided_service_ids,source,updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(contact_id) DO UPDATE SET
-                    phone_e164=excluded.phone_e164,phone_country_code=excluded.phone_country_code,
-                    first_name=excluded.first_name,role=excluded.role,country=excluded.country,city=excluded.city,
-                    app_installed=excluded.app_installed,app_registered=excluded.app_registered,
-                    device_platform=excluded.device_platform,provided_services=excluded.provided_services,
-                    provided_service_ids=excluded.provided_service_ids,source=excluded.source,updated_at=excluded.updated_at
-            """, (
-                contact.contact_id, phone, contact.phone_country_code or (phone[1:3] if phone.startswith('+') else ''), contact.first_name, contact.role,
-                contact.country, contact.city, int(contact.app_installed),
-                int(contact.app_registered), contact.device_platform,
-                json.dumps(contact.provided_services, ensure_ascii=False),
-                json.dumps(contact.provided_service_ids),
-                payload.source, now,
-            ))
+            try:
+                conn.execute("""
+                    INSERT INTO whatsapp_marketing_audience(
+                        contact_id,phone_e164,phone_country_code,first_name,role,country,city,app_installed,app_registered,
+                        device_platform,provided_services,provided_service_ids,source,updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(contact_id) DO UPDATE SET
+                        phone_e164=excluded.phone_e164,phone_country_code=excluded.phone_country_code,
+                        first_name=excluded.first_name,role=excluded.role,country=excluded.country,city=excluded.city,
+                        app_installed=excluded.app_installed,app_registered=excluded.app_registered,
+                        device_platform=excluded.device_platform,provided_services=excluded.provided_services,
+                        provided_service_ids=excluded.provided_service_ids,source=excluded.source,updated_at=excluded.updated_at
+                """, (
+                    contact.contact_id, phone, contact.phone_country_code or (phone[1:3] if phone.startswith('+') else ''), contact.first_name, contact.role,
+                    contact.country, contact.city, int(contact.app_installed),
+                    int(contact.app_registered), contact.device_platform,
+                    json.dumps(contact.provided_services, ensure_ascii=False),
+                    json.dumps(contact.provided_service_ids),
+                    payload.source, now,
+                ))
+            except sqlite3.IntegrityError:
+                # The full CRM mirror retains every record; campaign audience is unique by phone.
+                duplicate_phone_skipped += 1
+                continue
             imported += 1
             if contact.whatsapp_opt_in and contact.consent_source and contact.consent_evidence:
                 conn.execute("""
@@ -377,6 +383,7 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
         "imported_or_updated": imported,
         "new_explicit_consents": consented,
         "skipped_invalid_phones": skipped,
+        "skipped_duplicate_phone_audience_rows": duplicate_phone_skipped,
         "consent_inferred_from_phone": False,
         "source": payload.source,
     }
