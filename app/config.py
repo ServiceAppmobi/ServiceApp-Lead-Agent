@@ -448,6 +448,8 @@ class Settings:
     reddit_client_secret: str = os.getenv("REDDIT_CLIENT_SECRET", "").strip()
     brave_search_api_key: str = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
     serper_api_key: str = os.getenv("SERPER_API_KEY", "").strip()
+    marketing_crm_audience_url: str = os.getenv("MARKETING_CRM_AUDIENCE_URL", "").strip()
+    marketing_crm_sync_token: str = os.getenv("MARKETING_CRM_SYNC_TOKEN", "").strip()
     database_path: str = os.getenv("DATABASE_PATH", "./serviceapp_leads.db")
 
 
