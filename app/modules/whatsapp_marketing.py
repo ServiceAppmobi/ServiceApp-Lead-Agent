@@ -337,6 +337,38 @@ def sync_marketing_audience(payload: AudienceSyncRequest) -> Dict[str, Any]:
     }
 
 
+
+@router.post("/audience/sync-from-crm", dependencies=[Depends(_require_admin)])
+def sync_audience_from_dynamics() -> Dict[str, Any]:
+    """Pull the existing registered ServiceApp audience from the authenticated backend CRM export."""
+    if not settings.marketing_crm_audience_url or not settings.marketing_crm_sync_token:
+        raise HTTPException(status_code=503, detail="Dynamics marketing audience sync is not configured")
+    response = httpx.get(settings.marketing_crm_audience_url,
+                         headers={"X-Marketing-Sync-Token": settings.marketing_crm_sync_token}, timeout=45.0)
+    response.raise_for_status()
+    payload = response.json()
+    contacts = payload.get("contacts") or []
+    if not isinstance(contacts, list):
+        raise HTTPException(status_code=502, detail="CRM audience response is invalid")
+    sync_payload = AudienceSyncRequest(
+        source="Dynamics CRM",
+        contacts=[AudienceContact(
+            contact_id=str(item.get("contact_id") or ""),
+            phone=str(item.get("phone") or ""),
+            first_name=str(item.get("first_name") or ""),
+            role=str(item.get("role") or "customer"),
+            country=str(item.get("country") or ""),
+            city=str(item.get("city") or ""),
+            app_installed=bool(item.get("app_installed", False)),
+            app_registered=bool(item.get("app_registered", True)),
+            whatsapp_opt_in=False,
+        ) for item in contacts if item.get("contact_id") and item.get("phone")]
+    )
+    result = sync_marketing_audience(sync_payload)
+    result["crm_export_total"] = payload.get("total", len(contacts))
+    result["crm_source"] = payload.get("source", "Dynamics CRM")
+    result["marketing_consent_imported"] = False
+    return result
 @router.post("/campaigns/prepare", dependencies=[Depends(_require_admin)])
 def prepare_campaign(payload: CampaignCreateRequest) -> Dict[str, Any]:
     """Build a deduplicated campaign recipient snapshot from the synced CRM audience."""
