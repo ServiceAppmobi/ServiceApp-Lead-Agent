@@ -102,3 +102,12 @@ The CRM export endpoint only exports existing registered ServiceApp customers an
 - Configure GitHub repository secrets `SERVICEAPP_LEAD_AGENT_URL` and `SERVICEAPP_MARKETING_ADMIN_TOKEN`. The dispatcher remains paused unless the server has `ENABLE_WHATSAPP_MARKETING=true` and `WHATSAPP_MARKETING_DRY_RUN=false`.
 - Each scheduler pass processes up to 25 recipients per due campaign; the global rolling 24-hour safety cap remains 250 unique recipients across all campaigns.
 - Estimated Meta messaging cost and cost per registration are reported using `WHATSAPP_MARKETING_COST_PER_MESSAGE_BRL` (default R$0.3217 from the initial planning estimate; update this setting to the current Meta tariff before launch).
+
+
+### Dynamics device and provider service sync
+
+- The CRM sync first calls the authenticated backend `/api/internal/marketing/sync-provider-services` route to reconcile existing provider service links from Account to Contact, then fetches the audience export.
+- All Dynamics Contacts and Leads are mirrored into `whatsapp_marketing_crm_records`, including records without phone numbers. Active registered devices are stored as `Android`, `iOS`, or `Windows`; no active device record is reported as `Unknown`.
+- Lead platform is populated only from a linked Contact or an exact phone-digit match to a Contact. Otherwise it remains `Unknown`.
+- Provider service names are imported only from the English service catalogue translation (`new_Jezyk=100000001`); stable Subject IDs are retained for reconciliation.
+- WhatsApp marketing consent is still never inferred from device platform, CRM presence, or phone number.
