@@ -35,7 +35,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-uvicorn app.main:app --reload --port 8000
+uvicorn app.marketing_app:app --reload --port 8000
 ```
 
 Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kliknij **„Uruchom test São Paulo (5 zawodów)”**, aby zobaczyć pełny przepływ i podgląd HTML wygenerowanych maili po portugalsku.
@@ -72,7 +72,7 @@ The marketing dispatcher is separate from operational alerts and is deliberately
 
 - `POST /api/whatsapp/marketing/consent` (admin token): record an explicit marketing-only opt-in with E.164 phone, capture source, and evidence. Call this only after a real affirmative opt-in has been captured in the app/site; do not infer consent from registration, an inbound support message, or an existing phone number.
 - `POST /api/whatsapp/marketing/send-template` (admin token): sends to one recipient only, requires active marketing consent and a Twilio-approved WhatsApp Content Template SID (`HX...`). Free-form body marketing is not supported.
-- `ENABLE_WHATSAPP_MARKETING=false` and `WHATSAPP_MARKETING_DRY_RUN=true` are the defaults. Both must be deliberately configured for a live test; no bulk campaign endpoint is provided.
+- `ENABLE_WHATSAPP_MARKETING=false` and `WHATSAPP_MARKETING_DRY_RUN=true` are the defaults. Both must be deliberately configured for a live test. The single-recipient `send-template` route is distinct from the campaign batch dispatch route described below.
 - The production entrypoint `app.marketing_app:app` mounts these routes. The inbound Twilio middleware verifies the signature, deduplicates accepted MessageSid values, and persists STOP/STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT/SAIR/PARAR as marketing opt-outs.
 - Opt-out is channel-specific and remains separate from transactional/service messages. Re-consent must be explicitly captured and audited; a START/UNSTOP keyword alone does not grant marketing consent.
 - The SQLite consent tables use the configured `DATABASE_PATH`. Production must use the existing durable shared database location; do not rely on ephemeral instance storage.
@@ -82,7 +82,7 @@ This code does not create or submit Meta templates, change Twilio sender configu
 
 ### Campaign segmentation and existing Dynamics audience
 
-- `POST /api/whatsapp/marketing/audience/sync-from-crm` pulls the existing registered ServiceApp customer/provider contacts from the private backend export endpoint. Required configuration: `MARKETING_CRM_AUDIENCE_URL` and `MARKETING_CRM_SYNC_TOKEN`.
+- `POST /api/whatsapp/marketing/audience/sync-from-crm` pulls the existing registered ServiceApp customer/provider contacts from the private backend export endpoint. Required configuration: `MARKETING_CRM_AUDIENCE_URL`, `MARKETING_CRM_SYNC_TOKEN`, and the separately scoped `MARKETING_CRM_PROVIDER_SYNC_TOKEN` for the provider-service reconciliation write.
 - The sync carries contact ID, E.164 phone, country, city and customer/provider role. It marks these CRM app accounts as registered. It does **not** guess whether the app is currently installed.
 - Importing a CRM phone number never creates WhatsApp marketing consent. All existing contacts remain excluded until an explicit, evidenced WhatsApp marketing opt-in is captured.
 - `POST /api/whatsapp/marketing/audience/sync` supports a secure CRM sync payload; consent is only stored when both explicit opt-in and consent evidence/source are present.
