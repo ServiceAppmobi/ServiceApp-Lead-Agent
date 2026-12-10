@@ -767,24 +767,50 @@ def test_search_diagnostics_identifies_stale_reddit_archive(monkeypatch) -> None
 
 def test_whatsapp_twilio_webhook_and_group_export() -> None:
     from fastapi.testclient import TestClient
+    from twilio.request_validator import RequestValidator
     import app.main as main_mod
+    from app.config import settings
 
     main_mod.db = _make_temp_db()
     client = TestClient(main_mod.app)
+    old_token = settings.twilio_auth_token
+    old_base_url = settings.public_base_url
+    settings.twilio_auth_token = "test_twilio_auth_token"
+    settings.public_base_url = "https://leads.serviceapp.mobi"
+    try:
+        # Podpis poprawny: zapisuje surową wiadomość, ale nie uruchamia pipeline'u.
+        body = "From=whatsapp%3A%2B5511998887766&ProfileName=Carla+Mendes&Body=Procuro+encanador+urgente+em+Pinheiros%2C+S%C3%A3o+Paulo+vazamento+na+pia"
+        url = "https://leads.serviceapp.mobi/api/webhooks/twilio-whatsapp"
+        params = {
+            "From": "whatsapp:+5511998887766",
+            "ProfileName": "Carla Mendes",
+            "Body": "Procuro encanador urgente em Pinheiros, São Paulo vazamento na pia",
+        }
+        signature = RequestValidator(settings.twilio_auth_token).compute_signature(url, params)
+        headers = {
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Twilio-Signature": signature,
+        }
+        r_wa = client.post("/api/webhooks/twilio-whatsapp", content=body, headers=headers)
+        assert r_wa.status_code == 200
+        assert "<Response><Message>" in r_wa.text
+        raw = main_mod.db.fetch_one("SELECT * FROM raw_posts WHERE author_name = 'Carla Mendes'")
+        assert raw is not None
+        assert raw["author_phone"] == "+5511998887766"
+        assert main_mod.db.fetch_one("SELECT COUNT(*) AS c FROM leads")["c"] == 0
 
-    # 1. Przychodząca wiadomość Twilio WhatsApp (z prawdziwym numerem telefonu klienta!)
-    r_wa = client.post(
-        "/api/webhooks/twilio-whatsapp",
-        content="From=whatsapp%3A%2B5511998887766&ProfileName=Carla+Mendes&Body=Procuro+encanador+urgente+em+Pinheiros%2C+S%C3%A3o+Paulo+vazamento+na+pia",
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-    )
-    assert r_wa.status_code == 200
-    assert "<Response><Message>" in r_wa.text
-    lead = main_mod.db.fetch_one("SELECT * FROM leads WHERE author_name = 'Carla Mendes'")
-    assert lead is not None
-    assert lead["author_phone"] == "+5511998887766"
-    assert lead["service_category"] == "encanador"
-    assert lead["status"] == "sent"
+        # Niepoprawny podpis -> 403 i brak zapisu.
+        bad_headers = {**headers, "X-Twilio-Signature": "invalid"}
+        bad = client.post(
+            "/api/webhooks/twilio-whatsapp",
+            content="From=whatsapp%3A%2B5511990000000&ProfileName=Fake&Body=spam",
+            headers=bad_headers,
+        )
+        assert bad.status_code == 403
+        assert main_mod.db.fetch_one("SELECT COUNT(*) AS c FROM raw_posts")["c"] == 1
+    finally:
+        settings.twilio_auth_token = old_token
+        settings.public_base_url = old_base_url
 
     # 2. Import eksportu grupy WhatsApp (.txt) — pogaduszki odrzucone, zlecenie elektryka przechodzi
     sample_export = (
