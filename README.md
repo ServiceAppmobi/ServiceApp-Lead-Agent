@@ -93,3 +93,12 @@ This code does not create or submit Meta templates, change Twilio sender configu
 - Reports are available at `GET /api/whatsapp/marketing/campaigns/{id}/report`.
 
 The CRM export endpoint only exports existing registered ServiceApp customers and providers. New prospect leads from other sources remain a separate audience stream. The marketing consent field is intentionally not written into Dynamics until the authoritative CRM field has been confirmed. No live campaign is activated by these changes.
+
+
+### Campaign scheduling and cost reporting
+
+- A campaign may include a timezone-aware `scheduled_at` timestamp when prepared. Campaigns without it remain in `prepared` state and are never picked up automatically.
+- The GitHub Actions workflow `.github/workflows/whatsapp-campaign-scheduler.yml` checks every 30 minutes for campaigns explicitly marked `scheduled`. It calls `POST /api/whatsapp/marketing/campaigns/dispatch-due`.
+- Configure GitHub repository secrets `SERVICEAPP_LEAD_AGENT_URL` and `SERVICEAPP_MARKETING_ADMIN_TOKEN`. The dispatcher remains paused unless the server has `ENABLE_WHATSAPP_MARKETING=true` and `WHATSAPP_MARKETING_DRY_RUN=false`.
+- Each scheduler pass processes up to 25 recipients per due campaign; the global rolling 24-hour safety cap remains 250 unique recipients across all campaigns.
+- Estimated Meta messaging cost and cost per registration are reported using `WHATSAPP_MARKETING_COST_PER_MESSAGE_BRL` (default R$0.3217 from the initial planning estimate; update this setting to the current Meta tariff before launch).
