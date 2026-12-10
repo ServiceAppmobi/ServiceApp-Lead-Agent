@@ -45,3 +45,13 @@ Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kl
 2. Skonfiguruj SPF, DKIM, DMARC na domenie `serviceapp.mobi` i dodaj `RESEND_API_KEY` (lub `SENDGRID_API_KEY`).
 3. Zmień `DRY_RUN=false` oraz `ENFORCE_SEND_HOURS=true` (okno 8:00–20:00 czasu São Paulo).
 4. Podłącz zewnętrzny crawler (np. Apify / Make / n8n) do webhooka `POST /api/ingest`.
+
+
+## WhatsApp Twilio — hardening / AWS
+
+- Endpoint `POST /api/webhooks/twilio-whatsapp` wymaga prawidłowego nagłówka `X-Twilio-Signature`; walidacja używa `TWILIO_AUTH_TOKEN` i kanonicznego `PUBLIC_BASE_URL`.
+- `PUBLIC_BASE_URL` musi wskazywać publiczny adres HTTPS, np. `https://leads.serviceapp.mobi`. Brak tokenu lub HTTPS powoduje odmowę obsługi (fail closed).
+- Webhook zapisuje przychodzące wiadomości, ale nie uruchamia automatycznie pipeline'u ani wysyłki e-mail/WhatsApp. Komendy STOP/SAIR/PARAR nie są przetwarzane jako leady.
+- `GET /healthz` jest prostym health checkiem dla AWS Elastic Beanstalk / load balancera.
+- AWS Elastic Beanstalk może uruchomić aplikację przez `Procfile`; przed wdrożeniem produkcyjnym trzeba skonfigurować trwałe współdzielone miejsce dla `DATABASE_PATH` (np. EFS) i ustawić sekrety w konfiguracji środowiska AWS. Nie wolno polegać na lokalnym dysku instancji jako trwałej bazie.
+- Nie włączaj `ENABLE_TWILIO_ALERTS` ani automatycznego pipeline'u bez osobnego przeglądu zgód, rezygnacji, szablonów WhatsApp i limitów wysyłki.
