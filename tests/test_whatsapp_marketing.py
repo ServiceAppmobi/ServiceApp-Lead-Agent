@@ -164,3 +164,46 @@ def test_campaign_dispatch_enforces_250_unique_recipient_rolling_cap(tmp_path, m
     result = wa.dispatch_campaign_batch(campaign["campaign_id"], batch_size=25)
     assert result["processed"] == 0
     assert result["message_sent"] is False
+
+
+def test_device_platform_and_english_service_catalogue_are_synced(tmp_path, monkeypatch):
+    monkeypatch.setattr(wa, "DB_PATH", str(tmp_path / "wa.db"))
+    result = wa.sync_marketing_audience(
+        wa.AudienceSyncRequest(
+            source="Dynamics CRM",
+            contacts=[
+                wa.AudienceContact(
+                    contact_id="provider-contact-1",
+                    phone="+5511999999999",
+                    role="provider",
+                    country="Brasil",
+                    city="São Paulo",
+                    app_registered=True,
+                    device_platform="Android,iOS",
+                    provided_services=["Plumbing", "Electrical"],
+                    provided_service_ids=["subject-plumbing", "subject-electrical"],
+                )
+            ],
+        )
+    )
+    assert result["imported_or_updated"] == 1
+    with wa._connect() as conn:
+        row = conn.execute(
+            "SELECT device_platform,provided_services,provided_service_ids FROM whatsapp_marketing_audience WHERE contact_id=?",
+            ("provider-contact-1",),
+        ).fetchone()
+        conn.execute(
+            """INSERT INTO whatsapp_marketing_crm_records(
+                entity_name,record_id,device_platform,device_platforms,provided_services,
+                provided_service_ids,app_registered,updated_at
+            ) VALUES('lead','lead-1','iOS','[""iOS""]','[]','[]',0,?)""",
+            (wa._now(),),
+        )
+        lead = conn.execute(
+            "SELECT entity_name,device_platform FROM whatsapp_marketing_crm_records WHERE record_id='lead-1'"
+        ).fetchone()
+    assert row["device_platform"] == "Android,iOS"
+    assert row["provided_services"] == '["Plumbing", "Electrical"]'
+    assert row["provided_service_ids"] == '["subject-plumbing", "subject-electrical"]'
+    assert lead["entity_name"] == "lead"
+    assert lead["device_platform"] == "iOS"
