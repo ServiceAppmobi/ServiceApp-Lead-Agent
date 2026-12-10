@@ -280,6 +280,14 @@ class CampaignCreateRequest(BaseModel):
     template_variables: Dict[str, str] = Field(default_factory=dict)
 
 
+def _contacted_in_last_24h(conn: sqlite3.Connection, phone: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM whatsapp_marketing_sends WHERE phone_e164=? AND created_at >= datetime('now','-24 hours') LIMIT 1",
+        (phone,),
+    ).fetchone()
+    return row is not None
+
+
 def _active_consent(conn: sqlite3.Connection, phone: str) -> bool:
     row = conn.execute(
         "SELECT opted_in,opted_out_at FROM whatsapp_marketing_consent WHERE phone_e164=?",
@@ -448,7 +456,6 @@ def preview_campaign(campaign_id: str) -> Dict[str, Any]:
             SELECT COUNT(DISTINCT phone_e164) AS c
             FROM whatsapp_marketing_sends
             WHERE created_at >= datetime('now','-24 hours')
-              AND status IN ('submitted','dry_run')
         """).fetchone()["c"]
     return {
         "campaign": dict(campaign),
@@ -539,6 +546,12 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
         now = _now()
         with _connect() as conn:
             for recipient in recipients:
+                if _contacted_in_last_24h(conn, recipient["phone_e164"]):
+                    conn.execute("""
+                        UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='already_contacted_in_last_24h'
+                        WHERE campaign_id=? AND phone_e164=?
+                    """, (campaign_id, recipient["phone_e164"]))
+                    continue
                 if not _active_consent(conn, recipient["phone_e164"]):
                     conn.execute("""
                         UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='consent_missing_or_revoked'
@@ -561,6 +574,12 @@ def dispatch_campaign_batch(campaign_id: str, batch_size: int = 25) -> Dict[str,
     for recipient in recipients:
         phone = recipient["phone_e164"]
         with _connect() as conn:
+            if _contacted_in_last_24h(conn, phone):
+                conn.execute("""
+                    UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='already_contacted_in_last_24h'
+                    WHERE campaign_id=? AND phone_e164=?
+                """, (campaign_id, phone))
+                continue
             if not _active_consent(conn, phone):
                 conn.execute("""
                     UPDATE whatsapp_marketing_campaign_recipients SET status='excluded',error='consent_missing_or_revoked'
@@ -621,4 +640,8 @@ async def twilio_marketing_status(request: Request) -> Dict[str, Any]:
     with _connect() as conn:
         conn.execute("UPDATE whatsapp_marketing_sends SET status=? WHERE twilio_sid=?", (status, sid))
         conn.execute("UPDATE whatsapp_marketing_campaign_recipients SET status=? WHERE twilio_sid=?", (status, sid))
+        row = conn.execute("SELECT phone_e164,campaign_id FROM whatsapp_marketing_campaign_recipients WHERE twilio_sid=?", (sid,)).fetchone()
+        if row:
+            conn.execute("UPDATE whatsapp_marketing_audience SET whatsapp_campaign_status=?,last_whatsapp_campaign=?,updated_at=? WHERE phone_e164=?",
+                         (status, row["campaign_id"], _now(), row["phone_e164"]))
     return {"updated": True, "message_status": status}
