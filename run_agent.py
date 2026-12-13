@@ -19,6 +19,28 @@ from app.modules.sender import _dispatch_email, render_email_step
 from app.pipeline import run_followup_sequence, run_full_cycle
 
 
+def _resolve_crawler_flags(args) -> tuple[bool, bool]:
+    """(public_web, free_web) defaults for scheduled runs.
+
+    The cron workflow already passes the other crawler flags and the
+    Brave/Serper secrets, so free web (no key needed, DuckDuckGo fallback)
+    and public web (only when a Brave/Serper key is configured) turn on by
+    themselves in scheduled runs. Explicit --free-web/--no-free-web and
+    --public-web-search/--no-public-web-search always win.
+    """
+    scheduled = any((
+        args.gemini_search, args.google_news_rss, args.bluesky,
+        args.threads, args.reddit,
+    ))
+    has_search_key = bool(settings.brave_search_api_key or settings.serper_api_key)
+    public_web = (
+        args.public_web_search if args.public_web_search is not None
+        else bool(scheduled and has_search_key)
+    )
+    free_web = args.free_web if args.free_web is not None else bool(scheduled)
+    return public_web, free_web
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ServiceApp Lead Agent — standalone runner (AWS cron / GitHub Actions)."
@@ -28,12 +50,16 @@ def main() -> None:
     parser.add_argument("--google-news-rss", action="store_true", help="Darmowy monitor Google News RSS dla São Paulo")
     parser.add_argument("--bluesky", action="store_true", help="Darmowy monitor Bluesky Search API dla São Paulo")
     parser.add_argument("--threads", action="store_true", help="Przeszukaj publiczne posty Threads (threads.com/threads.net) dla São Paulo")
-    parser.add_argument("--free-web", action="store_true", help="Uruchom darmowy własny crawler webowy SP")
+    parser.add_argument("--free-web", action=argparse.BooleanOptionalAction, default=None,
+                        help="Darmowy crawler webowy SP (domyślnie włączony w przebiegach harmonogramowych; --no-free-web wyłącza)")
     parser.add_argument("--reddit", action="store_true", help="Przeszukaj r/saopaulo")
     parser.add_argument(
         "--public-web-search",
-        action="store_true",
-        help="Przeszukaj publiczny web przez Serper lub Brave Search API",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Publiczny web przez Serper/Brave (domyślnie włączony w harmonogramie, "
+             "gdy sekret BRAVE_SEARCH_API_KEY lub SERPER_API_KEY jest ustawiony; "
+             "--no-public-web-search wyłącza)",
     )
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")
     parser.add_argument("--followups", action="store_true", help="Wyślij zaległe Mail 2 (+24h) i Mail 3 (+72h)")
@@ -99,8 +125,8 @@ def main() -> None:
         crawl_bluesky=args.bluesky,
         crawl_threads=args.threads,
         crawl_reddit=args.reddit,
-        crawl_public_web=args.public_web_search,
-        crawl_free_web=args.free_web,
+        crawl_public_web=_resolve_crawler_flags(args)[0],
+        crawl_free_web=_resolve_crawler_flags(args)[1],
     )
 
     if args.followups:
