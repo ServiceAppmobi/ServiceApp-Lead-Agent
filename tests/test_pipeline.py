@@ -1521,3 +1521,143 @@ def test_personal_provider_email_is_not_rejected() -> None:
     assert extract_public_email_from_html("maria.diarista@hotmail.com") == (
         "maria.diarista@hotmail.com"
     )
+
+
+def test_verify_email_mx_accepts_personal_and_rejects_no_mx(monkeypatch) -> None:
+    from app.modules import provider_discovery as pd
+
+    pd._MX_CACHE.clear()
+    answers = {
+        ("gmail.com", "MX"): [{"data": "5 gmail-smtp-in.l.google.com."}],
+        ("no-mail.example.org", "MX"): [],
+        ("no-mail.example.org", "A"): [],
+    }
+    monkeypatch.setattr(
+        pd, "_dns_records", lambda domain, rtype: answers.get((domain, rtype), []),
+    )
+    assert pd.verify_email_mx("joao.eletricista@gmail.com") is True
+    assert pd.verify_email_mx("contato@no-mail.example.org") is False
+    assert pd.verify_email_mx("not-an-email") is False
+    pd._MX_CACHE.clear()
+
+
+def test_on_demand_provider_search_saves_mx_verified_provider(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules import provider_discovery as pd
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "brave_search_api_key", "")
+    monkeypatch.setattr(settings, "serper_api_key", "")
+    queries = []
+
+    def fake_search(query, max_results=8):
+        queries.append(query)
+        if "contato email" in query and "Osasco" in query:
+            return [
+                {
+                    "url": "https://encanador-osasco.example-site.com.br",
+                    "title": "Encanador Osasco - João",
+                    "snippet": "Atendimento urgente, contato joao.encanador@gmail.com",
+                },
+                {
+                    "url": "https://sem-email.example-site.com.br",
+                    "title": "Encanador sem e-mail",
+                    "snippet": "Ligue agora",
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(pd, "_search_provider_web", fake_search)
+    monkeypatch.setattr(pd, "fetch_public_email_from_website", lambda url, timeout=4.0: None)
+    monkeypatch.setattr(pd, "verify_email_mx", lambda email: email.endswith("@gmail.com"))
+
+    db = _make_temp_db()
+    lead = {
+        "lead_id": "lead_ondemand_1",
+        "service_category": "encanador",
+        "city": "Osasco",
+        "neighborhood": "",
+        "lat": -23.5324,
+        "lng": -46.7916,
+        "language": "pt",
+    }
+    result = pd.discover_providers_for_lead(db, lead, max_queries=2, target=1)
+    assert result["queries_used"] == 1  # stops once target reached
+    assert len(result["saved"]) == 1
+    assert result["saved"][0]["email"] == "joao.encanador@gmail.com"
+    stored = db.fetch_one(
+        "SELECT * FROM providers WHERE email = ?", ("joao.encanador@gmail.com",),
+    )
+    assert stored is not None
+    assert stored["city"] == "Osasco"
+    assert stored["provider_source"] == "on_demand_web_search"
+    # Second time the provider is already in the database: no duplicate save.
+    again = pd.discover_providers_for_lead(db, lead, max_queries=2, target=1)
+    assert again["saved"] == []
+    assert again["skipped_existing"] == 1
+    assert again["queries_used"] <= 2
+
+
+def test_pipeline_searches_internet_when_lead_has_no_db_match(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules import provider_discovery as pd
+    from app.modules.crawler import ingest_raw_post
+    from app.models import RawPostIn
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "dry_run", True)
+    monkeypatch.setattr(
+        pd, "_search_provider_web",
+        lambda query, max_results=8: [{
+            "url": "https://chaveiro-guarulhos.example-site.com.br",
+            "title": "Chaveiro Guarulhos 24h",
+            "snippet": "Contato: chaveiro.guarulhos@hotmail.com",
+        }],
+    )
+    monkeypatch.setattr(pd, "verify_email_mx", lambda email: True)
+
+    db = _make_temp_db()  # empty provider base: no database match possible
+    ingest_raw_post(db, RawPostIn(
+        source="Test",
+        text="Preciso de chaveiro urgente em Guarulhos, chave quebrou na fechadura",
+        author_name="Cliente",
+        author_url="https://www.facebook.com/groups/exemplo/posts/999",
+        language="pt",
+        location_city="Guarulhos",
+        post_date="2026-12-13",
+    ))
+    result = run_full_cycle(db, ensure_seed_providers=False)
+    assert result["approved_leads"] == 1
+    assert result["providers_discovered"] == 1
+    assert result["provider_search"][0]["queries_used"] <= (
+        settings.provider_search_max_queries_per_lead
+    )
+    # Offer goes out through the normal sender, still in DRY_RUN.
+    assert len(result["emails_sent"]) == 1
+    assert result["emails_sent"][0]["delivery_mode"] == "dry_run"
+    provider = db.fetch_one(
+        "SELECT * FROM providers WHERE email = ?", ("chaveiro.guarulhos@hotmail.com",),
+    )
+    assert provider is not None
+
+
+def test_scheduled_run_enables_free_and_public_web(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.config import settings
+    from run_agent import _resolve_crawler_flags
+
+    scheduled = SimpleNamespace(
+        gemini_search=True, google_news_rss=True, bluesky=True, threads=True,
+        reddit=True, public_web_search=None, free_web=None,
+    )
+    monkeypatch.setattr(settings, "brave_search_api_key", "")
+    monkeypatch.setattr(settings, "serper_api_key", "")
+    # Free web needs no key; public web stays off without Brave/Serper.
+    assert _resolve_crawler_flags(scheduled) == (False, True)
+    monkeypatch.setattr(settings, "serper_api_key", "test-key")
+    assert _resolve_crawler_flags(scheduled) == (True, True)
+    # Explicit opt-outs win.
+    scheduled.public_web_search = False
+    scheduled.free_web = False
+    assert _resolve_crawler_flags(scheduled) == (False, False)
