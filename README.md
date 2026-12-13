@@ -31,7 +31,8 @@ Wyszukiwanie obejmuje 43 miasta, których siedziby gmin leżą w promieniu 50 km
 
 Ten sam agent działa też dla metropolii Rio de Janeiro (Rio de Janeiro, Niterói, São Gonçalo, Duque de Caxias, Nova Iguaçu, Belford Roxo, São João de Meriti, Nilópolis, Mesquita, Queimados, Japeri, Itaboraí, Maricá, Magé, Guapimirim, Itaguaí, Seropédica, Paracambi, Tanguá, Cachoeiras de Macacu, Rio Bonito) z dzielnicami Rio i współrzędnymi do dopasowania w promieniu 25 km.
 
-- Przebieg harmonogramowy (9/12/15/18 BRT) uruchamia São Paulo, a potem automatycznie Rio jako drugi region z tymi samymi źródłami, filtrami, on-demand wyszukiwaniem usługodawców, ceną leada R$30 i przyciskami płatności/pobrania aplikacji. Raport o 18:00 BRT wysyłany jest osobno: „Daily Report — ServiceApp Lead Agent (Rio de Janeiro + 50 km)”.
+- Przebieg harmonogramowy co godzinę w oknie 8:00–20:00 BRT (raport dzienny o 18:00 BRT) uruchamia São Paulo, a potem automatycznie Rio jako drugi region z tymi samymi źródłami, filtrami, on-demand wyszukiwaniem usługodawców, ceną leada R$30 i przyciskami płatności/pobrania aplikacji. Raport o 18:00 BRT wysyłany jest osobno: „Daily Report — ServiceApp Lead Agent (Rio de Janeiro + 50 km)”.
+- Harmonogram GitHub Actions: `cron: "0 11-23 * * *"` (11:00–23:00 UTC = 8:00–20:00 BRT). Limity dzienne e-maili (`MAX_DAILY_EMAILS`) i `DRY_RUN` bez zmian.
 - Rio ma osobną bazę `serviceapp_leads_rio.db` (cache workflow; dodatkowo kopia bazy Rio jest zapisywana w głównej bazie, więc stan przetrwa nawet bez zmiany cache).
 - Ręcznie: `python run_agent.py --region rio_de_janeiro --gemini-search --google-news-rss --bluesky --reddit --threads --followups` albo `LEAD_AGENT_REGION=rio_de_janeiro`.
 - Wyłączenie drugiego regionu: `LEAD_AGENT_REGIONS=sao_paulo`.

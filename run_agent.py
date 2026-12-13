@@ -88,8 +88,8 @@ def _store_region_database(main_db_path: str, region_db_path: str, region_key: s
 def _run_other_regions(args) -> dict:
     """Run the Rio agent after São Paulo in the same scheduled invocation.
 
-    The existing workflow calls run_agent.py once every 4 hours (9/12/15/18
-    BRT, report at 18:00). Without a workflow change, the Rio run is spawned
+    The workflow calls run_agent.py hourly in the 8:00-20:00 BRT send
+    window (report at 18:00 BRT). Without a workflow change, the Rio run is spawned
     here as a subprocess with its own region, database and report, reusing
     exactly the same flags (sources, followups, report e-mail).
     """
