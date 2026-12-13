@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import html as html_lib
 import json
 import re
@@ -273,3 +274,281 @@ def discover_providers_gemini_saopaulo(
         saved.append(record)
 
     return saved
+
+
+# ---------------------------------------------------------------------------
+# On-demand provider search for a lead with no database match.
+#
+# Flow: build a small, bounded set of web queries around the lead (company
+# sites, service catalogues, Facebook pages, neighbouring municipalities),
+# run them through Brave/Serper when configured and DuckDuckGo HTML
+# otherwise, extract a publicly listed e-mail (personal mailboxes of small
+# providers are welcome), verify the domain can receive mail (MX, with the
+# RFC 5321 implicit-MX A-record fallback), save the provider to the database
+# so the next lead reuses it, and let the pipeline re-match and send through
+# the normal verifier/sender (daily limits and DRY_RUN still apply).
+# ---------------------------------------------------------------------------
+
+_MX_CACHE: Dict[str, bool] = {}
+_PROVIDER_CATALOG_SITES = (
+    "getninjas.com.br",
+    "habitissimo.com.br",
+    "cronoshare.com.br",
+    "profissionais.com.br",
+)
+MAX_PROVIDER_WEBSITE_FETCHES_PER_LEAD = 10
+
+
+def _dns_records(domain: str, record_type: str) -> Optional[List[Dict[str, Any]]]:
+    """DNS-over-HTTPS lookup; None means the lookup itself failed."""
+    try:
+        resp = httpx.get(
+            "https://cloudflare-dns.com/dns-query",
+            params={"name": domain, "type": record_type},
+            headers={"Accept": "application/dns-json"},
+            timeout=5.0,
+        )
+        if resp.status_code != 200:
+            return None
+        payload = resp.json()
+        if payload.get("Status") == 3:  # NXDOMAIN: definitively no mail
+            return []
+        return payload.get("Answer") or []
+    except Exception:
+        return None
+
+
+def verify_email_mx(email: str) -> bool:
+    """True when the address is well-formed and its domain accepts mail.
+
+    A definitive "no MX and no A record" rejects the address. A failed DNS
+    lookup (network error) fails open so a DNS outage cannot stop lead
+    delivery; the address was still publicly listed by the provider.
+    """
+    clean = (email or "").strip().lower()
+    if not EMAIL_REGEX.fullmatch(clean):
+        return False
+    domain = clean.split("@")[-1]
+    if any(bad in domain for bad in IGNORED_EMAIL_DOMAINS):
+        return False
+    if domain in _MX_CACHE:
+        return _MX_CACHE[domain]
+    mx = _dns_records(domain, "MX")
+    if mx:
+        result = True
+    elif mx is None:
+        result = True  # lookup failed: fail open
+    else:
+        a_records = _dns_records(domain, "A")
+        result = True if a_records is None else bool(a_records)
+    _MX_CACHE[domain] = result
+    return result
+
+
+def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str]]:
+    """One bounded web search: Brave, else Serper, else free DuckDuckGo."""
+    if settings.brave_search_api_key:
+        try:
+            resp = httpx.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                params={"q": query, "count": max_results, "country": "BR"},
+                headers={
+                    "Accept": "application/json",
+                    "X-Subscription-Token": settings.brave_search_api_key,
+                },
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                return [
+                    {
+                        "url": str(item.get("url") or ""),
+                        "title": str(item.get("title") or ""),
+                        "snippet": str(item.get("description") or ""),
+                    }
+                    for item in resp.json().get("web", {}).get("results", [])
+                    if isinstance(item, dict)
+                ]
+        except Exception:
+            pass
+    if settings.serper_api_key:
+        try:
+            resp = httpx.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
+                json={"q": query, "gl": "br", "hl": "pt-br", "num": max_results},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                return [
+                    {
+                        "url": str(item.get("link") or ""),
+                        "title": str(item.get("title") or ""),
+                        "snippet": str(item.get("snippet") or ""),
+                    }
+                    for item in resp.json().get("organic", [])
+                    if isinstance(item, dict)
+                ]
+        except Exception:
+            pass
+    return _ddg_html_search(query, max_results=max_results)
+
+
+def _neighbouring_cities(lead: Dict[str, Any], limit: int = 2) -> List[str]:
+    lat = float(lead.get("lat") or SAO_PAULO_AREA_CITIES["São Paulo"][0])
+    lng = float(lead.get("lng") or SAO_PAULO_AREA_CITIES["São Paulo"][1])
+
+    def distance(coords: Any) -> float:
+        return math.hypot(lat - coords[0], lng - coords[1])
+
+    return [
+        city for city, _ in sorted(
+            SAO_PAULO_AREA_CITIES.items(), key=lambda item: distance(item[1]),
+        )
+        if city != lead.get("city")
+    ][:limit]
+
+
+def _provider_search_queries(lead: Dict[str, Any]) -> List[str]:
+    prof = PROFESSIONS[lead["service_category"]]
+    label = prof.label_pt.split("/")[0].strip().lower()
+    keyword = prof.keywords_pt[0] if prof.keywords_pt else label
+    city = str(lead.get("city") or "São Paulo")
+    neighborhood = str(lead.get("neighborhood") or "").strip()
+    place = f"{neighborhood} {city}".strip()
+    catalogs = " OR ".join(f"site:{site}" for site in _PROVIDER_CATALOG_SITES)
+    queries = [
+        f'"{label}" {place} contato email',
+        f'"{keyword}" {city} orçamento contato whatsapp',
+        f'({catalogs}) "{label}" {city}',
+        f'site:facebook.com "{label}" {city} contato',
+        f'"{label}" perto de {place} atendimento contato',
+    ]
+    queries.extend(
+        f'"{label}" {neighbour} contato email'
+        for neighbour in _neighbouring_cities(lead)
+    )
+    return queries
+
+
+def discover_providers_for_lead(
+    db: Database,
+    lead: Dict[str, Any],
+    max_queries: Optional[int] = None,
+    target: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Search the internet for providers near a lead and save them to the DB.
+
+    Bounded by `max_queries` searches for this lead (default from settings)
+    and stops as soon as `target` new providers with an MX-verified e-mail
+    are saved. Returns diagnostics plus the saved provider records; sending
+    is left to the pipeline's verifier/sender so daily limits and DRY_RUN
+    are preserved.
+    """
+    result: Dict[str, Any] = {
+        "lead_id": lead.get("lead_id", ""),
+        "queries_used": 0,
+        "candidates_checked": 0,
+        "website_fetches": 0,
+        "saved": [],
+        "skipped_no_email": 0,
+        "skipped_mx": 0,
+        "skipped_existing": 0,
+        "skipped_unsubscribed": 0,
+    }
+    if lead.get("service_category") not in PROFESSIONS:
+        return result
+    budget = max(0, int(
+        settings.provider_search_max_queries_per_lead if max_queries is None else max_queries
+    ))
+    wanted = max(1, int(settings.max_providers_per_lead if target is None else target))
+    city = find_service_area_city(str(lead.get("city") or "")) or "São Paulo"
+    neighborhood = str(lead.get("neighborhood") or "").strip()
+    if lead.get("lat") and lead.get("lng"):
+        lat, lng = float(lead["lat"]), float(lead["lng"])
+    elif city == "São Paulo" and neighborhood in SAO_PAULO_NEIGHBORHOODS:
+        lat, lng = SAO_PAULO_NEIGHBORHOODS[neighborhood]
+    else:
+        lat, lng = SAO_PAULO_AREA_CITIES[city]
+
+    seen_emails: set[str] = set()
+
+    def save_candidate(name: str, email: Optional[str], phone: str = "") -> bool:
+        if not email:
+            result["skipped_no_email"] += 1
+            return False
+        email = email.strip().lower()
+        if email in seen_emails:
+            return False
+        seen_emails.add(email)
+        if db.fetch_one("SELECT provider_id FROM providers WHERE LOWER(email) = ?", (email,)):
+            result["skipped_existing"] += 1
+            return False
+        if db.fetch_one("SELECT email FROM unsubscribed WHERE email = ?", (email,)):
+            result["skipped_unsubscribed"] += 1
+            return False
+        if not verify_email_mx(email):
+            result["skipped_mx"] += 1
+            return False
+        pid_hash = hashlib.sha256(f"ondemand|{email}".encode("utf-8")).hexdigest()[:10]
+        record = {
+            "provider_id": f"prov_web_{pid_hash}",
+            "name": (name or PROFESSIONS[lead["service_category"]].label_pt)[:80],
+            "email": email,
+            "phone": phone[:30],
+            "service_category": lead["service_category"],
+            "city": city,
+            "neighborhood": neighborhood,
+            "lat": lat,
+            "lng": lng,
+            "languages": ["pt"],
+            "has_serviceapp": False,
+            "source": "on_demand_web_search",
+        }
+        db.upsert_provider(record)
+        result["saved"].append(record)
+        return True
+
+    for query in _provider_search_queries(lead):
+        if result["queries_used"] >= budget or len(result["saved"]) >= wanted:
+            break
+        result["queries_used"] += 1
+        for hit in _search_provider_web(query):
+            if len(result["saved"]) >= wanted:
+                break
+            result["candidates_checked"] += 1
+            email = extract_public_email_from_html(
+                f"{hit.get('title') or ''} {hit.get('snippet') or ''}"
+            )
+            if not email and hit.get("url", "").startswith("http"):
+                if result["website_fetches"] >= MAX_PROVIDER_WEBSITE_FETCHES_PER_LEAD:
+                    result["skipped_no_email"] += 1
+                    continue
+                result["website_fetches"] += 1
+                email = fetch_public_email_from_website(hit["url"], timeout=4.0)
+            save_candidate(str(hit.get("title") or "").strip(), email)
+
+    # Gemini Google Search as one more bounded source when still short.
+    if (
+        len(result["saved"]) < wanted
+        and result["queries_used"] < budget
+        and settings.gemini_api_key
+    ):
+        result["queries_used"] += 1
+        before = {
+            row["email"] for row in db.fetch_all("SELECT email FROM providers")
+        }
+        gemini_saved = discover_providers_gemini_saopaulo(
+            db, lead["service_category"], neighborhood, max_results=wanted, city=city,
+        )
+        for record in gemini_saved:
+            if record["email"] in before or record["email"] in seen_emails:
+                continue
+            seen_emails.add(record["email"])
+            if verify_email_mx(record["email"]):
+                result["saved"].append(record)
+            else:
+                # Gemini path already saved it; remove MX-invalid provider so
+                # it is never mailed.
+                db.execute("DELETE FROM providers WHERE email = ?", (record["email"],))
+                result["skipped_mx"] += 1
+    return result
