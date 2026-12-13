@@ -19,6 +19,7 @@ from app.config import (
     settings,
 )
 from app.database import Database
+from app.modules.email_verification import check_suppression
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 # Personal mailboxes (gmail.com, hotmail.com, outlook.com, yahoo.com, ...)
@@ -139,6 +140,9 @@ def discover_providers_free_web(
             skipped_no_email += 1
             continue
 
+        if check_suppression(db, email):
+            skipped_no_email += 1
+            continue
         pid_hash = hashlib.sha256(f"freeweb|{email}".encode("utf-8")).hexdigest()[:10]
         record = {
             "provider_id": f"prov_web_{pid_hash}",
@@ -247,6 +251,8 @@ def discover_providers_gemini_saopaulo(
         if not email and website.startswith("http"):
             email = fetch_public_email_from_website(website, timeout=4.0)
         if not email:
+            continue
+        if check_suppression(db, email):
             continue
 
         item_bairro = str(item.get("neighborhood") or bairro or "Centro").strip()
@@ -456,6 +462,7 @@ def discover_providers_for_lead(
         "skipped_mx": 0,
         "skipped_existing": 0,
         "skipped_unsubscribed": 0,
+        "skipped_suppressed": 0,
     }
     if lead.get("service_category") not in PROFESSIONS:
         return result
@@ -487,6 +494,11 @@ def discover_providers_for_lead(
             return False
         if db.fetch_one("SELECT email FROM unsubscribed WHERE email = ?", (email,)):
             result["skipped_unsubscribed"] += 1
+            return False
+        if check_suppression(db, email):
+            # Hard bounce / mailbox full / complained / pauza po soft
+            # bounce: nie zapisujemy i nie wysyłamy, także on-demand.
+            result["skipped_suppressed"] += 1
             return False
         if not verify_email_mx(email):
             result["skipped_mx"] += 1
@@ -546,7 +558,10 @@ def discover_providers_for_lead(
             if record["email"] in before or record["email"] in seen_emails:
                 continue
             seen_emails.add(record["email"])
-            if verify_email_mx(record["email"]):
+            if check_suppression(db, record["email"]):
+                db.execute("DELETE FROM providers WHERE email = ?", (record["email"],))
+                result["skipped_suppressed"] += 1
+            elif verify_email_mx(record["email"]):
                 result["saved"].append(record)
             else:
                 # Gemini path already saved it; remove MX-invalid provider so

@@ -118,12 +118,77 @@ class Database:
                     provider_id TEXT,
                     unsubscribed_at TEXT NOT NULL
                 );
+
+                -- Suppression list: adresy, na które NIE wysyłamy ofert.
+                -- permanent=1: hard bounce / mailbox full / user unknown /
+                -- complained / suppressed w Resend / nieprawidłowa składnia
+                -- (nigdy więcej). permanent=0 + paused_until w przyszłości:
+                -- pauza po soft bounce (po EMAIL_SOFT_BOUNCE_MAX próbach
+                -- wpis staje się permanentny).
+                CREATE TABLE IF NOT EXISTS email_suppressions (
+                    email TEXT PRIMARY KEY,
+                    reason TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    permanent INTEGER NOT NULL DEFAULT 1,
+                    soft_bounce_count INTEGER NOT NULL DEFAULT 0,
+                    paused_until TEXT,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                );
+
+                -- Cache wyników weryfikacji przed wysyłką (składnia/MX/SMTP
+                -- probe), żeby co godzinę nie odpytywać tych samych serwerów.
+                CREATE TABLE IF NOT EXISTS email_verification_cache (
+                    email TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    confidence TEXT NOT NULL DEFAULT 'medium',
+                    is_role INTEGER NOT NULL DEFAULT 0,
+                    is_catch_all INTEGER NOT NULL DEFAULT 0,
+                    mx_hosts TEXT NOT NULL DEFAULT '[]',
+                    smtp_code INTEGER,
+                    detail TEXT NOT NULL DEFAULT '',
+                    checked_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL
+                );
+
+                -- Zdarzenia dostaw z Resend (webhook / polling statusów):
+                -- podstawa suppression i bounce rate w raporcie dziennym.
+                CREATE TABLE IF NOT EXISTS email_delivery_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    bounce_type TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    provider_message_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_events_dedupe
+                    ON email_delivery_events (provider_message_id, event_type, email)
+                    WHERE provider_message_id != '';
+
+                -- Pominięcia przed wysyłką wg powodu (raport dzienny).
+                CREATE TABLE IF NOT EXISTS email_send_skips (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    email TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    lead_id TEXT NOT NULL DEFAULT '',
+                    provider_id TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             raw_columns = {row["name"] for row in conn.execute("PRAGMA table_info(raw_posts)")}
             for column in ("location_city", "location_evidence", "post_date"):
                 if column not in raw_columns:
                     conn.execute(f"ALTER TABLE raw_posts ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            sent_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sent_emails)")}
+            for column in ("provider_message_id", "delivery_status"):
+                if column not in sent_columns:
+                    conn.execute(
+                        f"ALTER TABLE sent_emails ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
+                    )
 
     def fetch_all(self, query: str, params: tuple = ()) -> List[Dict[str, Any]]:
         with self.connect() as conn:

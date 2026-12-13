@@ -5,6 +5,7 @@ from typing import Any, Dict, Tuple
 
 from app.config import PROFESSIONS, find_service_area_city, settings
 from app.database import Database
+from app.modules.email_verification import pre_send_check
 
 
 def _current_sao_paulo_hour() -> int:
@@ -71,14 +72,21 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
     return True, "ok"
 
 
-def verify_provider_can_receive(db: Database, provider: Dict[str, Any]) -> Tuple[bool, str]:
+def verify_provider_can_receive(
+    db: Database, provider: Dict[str, Any], lead_id: str = ""
+) -> Tuple[bool, str]:
     """
     Moduł 4: VERIFIER (poziom usługodawcy & wysyłki)
     Sprawdza:
     1. Czy usługodawca nie wypisał się (LGPD / RODO).
-    2. Czy nie dostał już dzisiaj maila (max 1 mail/dzień na usługodawcę).
-    3. Czy nie przekroczono dziennego limitu domeny (MAX_DAILY_EMAILS).
-    4. Czy jesteśmy w oknie 8:00 - 20:00 czasu lokalnego (BRT) (jeśli ENFORCE_SEND_HOURS=true).
+    2. Weryfikacja adresu przed wysyłką: suppression list (hard bounce /
+       mailbox full / user unknown / complained / suppressed w Resend,
+       pauza po soft bounce), składnia, MX i SMTP probe. Wynik
+       ``unverified`` (np. zablokowany port 25 w GitHub Actions) NIE
+       odrzuca adresu. Adresy osobiste (Gmail itd.) są akceptowane.
+    3. Czy nie dostał już dzisiaj maila (max 1 mail/dzień na usługodawcę).
+    4. Czy nie przekroczono dziennego limitu domeny (MAX_DAILY_EMAILS).
+    5. Czy jesteśmy w oknie 8:00 - 20:00 czasu lokalnego (BRT) (jeśli ENFORCE_SEND_HOURS=true).
     """
     email = provider["email"].lower().strip()
 
@@ -109,5 +117,14 @@ def verify_provider_can_receive(db: Database, provider: Dict[str, Any]) -> Tuple
         hour = _current_sao_paulo_hour()
         if not (8 <= hour < 20):
             return False, f"outside_local_send_window:{hour}h"
+
+    # Weryfikacja adresu na końcu: nie odpytujemy DNS/SMTP, gdy wysyłka
+    # i tak jest zablokowana limitami albo oknem czasowym.
+    allowed, verification = pre_send_check(
+        db, email, lead_id=lead_id,
+        provider_id=str(provider.get("provider_id") or ""),
+    )
+    if not allowed:
+        return False, f"email_verification:{verification.reason}"
 
     return True, "ok"

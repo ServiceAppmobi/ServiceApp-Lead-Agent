@@ -24,6 +24,7 @@ from app.modules.provider_discovery import (
     discover_providers_for_lead,
     discover_providers_gemini_saopaulo,
 )
+from app.modules.email_verification import sync_resend_delivery_statuses
 from app.modules.sender import send_lead_email
 from app.modules.twilio_notifier import send_twilio_alert
 from app.modules.verifier import verify_lead, verify_provider_can_receive
@@ -59,7 +60,15 @@ def run_full_cycle(
         "emails_sent": [],
         "twilio_alerts": [],
         "skipped_providers": [],
+        "emails_skipped_verification": 0,
+        "resend_delivery_sync": {},
     }
+
+    # Zanim wyślemy kolejne oferty: pobierz z Resend suppression listę i
+    # statusy ostatnich wysyłek (bounce/complained/suppressed), żeby
+    # złe adresy trafiły na suppression list przed kolejną wysyłką.
+    # W DRY_RUN / bez klucza Resend to no-op.
+    summary["resend_delivery_sync"] = sync_resend_delivery_statuses(db)
 
     if ensure_seed_providers and settings.dry_run and ACTIVE_REGION.key == "sao_paulo":
         existing_provs = db.fetch_one("SELECT COUNT(*) as cnt FROM providers")
@@ -133,8 +142,12 @@ def run_full_cycle(
         if stats is not None:
             stats.approved_leads += 1
 
-        # 3. MATCHER (max 3 najbliższych usługodawców)
-        matched = match_providers_for_lead(db, lead)
+        # 3. MATCHER (max 3 wysyłki na lead; pula kandydatów większa, żeby
+        # pominięcie adresu przez weryfikację/limit dzienny nie marnowało
+        # miejsca — slot dostaje kolejny usługodawca)
+        matched = match_providers_for_lead(
+            db, lead, max_providers=settings.max_providers_per_lead * 3
+        )
         searched_on_demand = False
         if not matched and settings.enable_provider_web_search:
             searched_on_demand = True
@@ -149,7 +162,9 @@ def run_full_cycle(
             )
             summary["providers_discovered"] += len(search["saved"])
             if search["saved"]:
-                matched = match_providers_for_lead(db, lead)
+                matched = match_providers_for_lead(
+                    db, lead, max_providers=settings.max_providers_per_lead * 3
+                )
         if not searched_on_demand and len(matched) < settings.max_providers_per_lead and settings.gemini_api_key:
             newly_found = discover_providers_gemini_saopaulo(
                 db,
@@ -159,12 +174,17 @@ def run_full_cycle(
             )
             summary["providers_discovered"] += len(newly_found)
             if newly_found:
-                matched = match_providers_for_lead(db, lead)
+                matched = match_providers_for_lead(
+                    db, lead, max_providers=settings.max_providers_per_lead * 3
+                )
         sent_for_lead = 0
 
         for prov in matched:
-            # 4b. VERIFIER (poziom usługodawcy: wypisani, limit 1/dzień, okno czasowe)
-            ok_prov, prov_reason = verify_provider_can_receive(db, prov)
+            if sent_for_lead >= settings.max_providers_per_lead:
+                break
+            # 4b. VERIFIER (poziom usługodawcy: wypisani, weryfikacja
+            # adresu/suppression, limit 1/dzień, okno czasowe)
+            ok_prov, prov_reason = verify_provider_can_receive(db, prov, lead_id=lead["lead_id"])
             if not ok_prov:
                 summary["skipped_providers"].append(
                     {
@@ -173,6 +193,12 @@ def run_full_cycle(
                         "reason": prov_reason,
                     }
                 )
+                if prov_reason.startswith("email_verification:"):
+                    summary["emails_skipped_verification"] += 1
+                if prov_reason in (
+                    "global_daily_limit_reached",
+                ) or prov_reason.startswith("outside_local_send_window"):
+                    break
                 continue
 
             # 5. SENDER (Mail 1 - Dzień 0 + opcjonalny SMS/WhatsApp Twilio)
@@ -183,6 +209,16 @@ def run_full_cycle(
                 distance_km=prov["distance_km"],
                 step=1,
             )
+            if sent.get("skipped"):
+                summary["skipped_providers"].append(
+                    {
+                        "lead_id": lead["lead_id"],
+                        "provider_id": prov["provider_id"],
+                        "reason": f"email_verification:{sent.get('skip_reason', '')}",
+                    }
+                )
+                summary["emails_skipped_verification"] += 1
+                continue
             summary["emails_sent"].append(sent)
             if prov.get("phone"):
                 alert = send_twilio_alert(prov["phone"], lead, prov["distance_km"], channel="sms")
@@ -207,6 +243,9 @@ def run_followup_sequence(db: Database, force_test: bool = False) -> Dict[str, A
     """
     now = datetime.now(timezone.utc)
     sent_followups: List[Dict[str, Any]] = []
+    skipped_followups: List[Dict[str, Any]] = []
+    # Bounce/complaint po Mailu 1/2 ma zatrzymać kolejne maile sekwencji.
+    sync_resend_delivery_statuses(db)
 
     # Najpierw Krok 2 -> Krok 3 (+48h po kroku 2 = Dzień 3),
     # aby świeżo wysłany Krok 2 nigdy nie wywołał Kroku 3 w tym samym cyklu.
@@ -257,7 +296,10 @@ def run_followup_sequence(db: Database, force_test: bool = False) -> Dict[str, A
             step=3,
             weekly_count=weekly_count,
         )
-        sent_followups.append(sent)
+        if sent.get("skipped"):
+            skipped_followups.append(sent)
+        else:
+            sent_followups.append(sent)
 
     # Następnie Krok 1 -> Krok 2 (+24h)
     step1_rows = db.fetch_all(
@@ -300,6 +342,14 @@ def run_followup_sequence(db: Database, force_test: bool = False) -> Dict[str, A
             distance_km=float(row.get("distance_km") or 2.0),
             step=2,
         )
-        sent_followups.append(sent)
+        if sent.get("skipped"):
+            skipped_followups.append(sent)
+        else:
+            sent_followups.append(sent)
 
-    return {"followups_sent": len(sent_followups), "items": sent_followups}
+    return {
+        "followups_sent": len(sent_followups),
+        "followups_skipped_verification": len(skipped_followups),
+        "items": sent_followups,
+        "skipped_items": skipped_followups,
+    }

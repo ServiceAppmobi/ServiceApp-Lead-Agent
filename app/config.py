@@ -590,6 +590,38 @@ class Settings:
     email_from: str = os.getenv(
         "EMAIL_FROM", "ServiceApp <office@serviceapp.mobi>"
     )
+    # Weryfikacja adresów przed wysyłką (ochrona jakości domeny):
+    # składnia + MX (DNS-over-HTTPS) + SMTP probe (RCPT TO, bez wysyłki),
+    # suppression list i pauzy po soft bounce'ach w bazie SQLite.
+    # Adresy osobiste (Gmail/Hotmail/...) NIE są odrzucane — drobni
+    # przedsiębiorcy często mają tylko taką skrzynkę.
+    email_verification_enabled: bool = _env_bool("EMAIL_VERIFICATION_ENABLED", True)
+    email_smtp_probe_enabled: bool = _env_bool("EMAIL_SMTP_PROBE_ENABLED", True)
+    email_smtp_probe_timeout_seconds: float = float(
+        os.getenv("EMAIL_SMTP_PROBE_TIMEOUT_SECONDS", "4")
+    )
+    email_verification_mail_from: str = os.getenv(
+        "EMAIL_VERIFICATION_MAIL_FROM", ""
+    ).strip()
+    email_verification_cache_ttl_days: int = int(
+        os.getenv("EMAIL_VERIFICATION_CACHE_TTL_DAYS", "30")
+    )
+    email_verification_unverified_ttl_hours: int = int(
+        os.getenv("EMAIL_VERIFICATION_UNVERIFIED_TTL_HOURS", "24")
+    )
+    email_soft_bounce_pause_days: int = int(
+        os.getenv("EMAIL_SOFT_BOUNCE_PAUSE_DAYS", "3")
+    )
+    email_soft_bounce_max: int = int(os.getenv("EMAIL_SOFT_BOUNCE_MAX", "3"))
+    # Resend: polling statusów dostaw (bounce/complained/suppressed) na
+    # początku cyklu + opcjonalny webhook (podpis Svix) na wdrożonym API.
+    resend_delivery_sync_enabled: bool = _env_bool(
+        "RESEND_DELIVERY_SYNC_ENABLED", True
+    )
+    resend_delivery_sync_limit: int = int(
+        os.getenv("RESEND_DELIVERY_SYNC_LIMIT", "100")
+    )
+    resend_webhook_secret: str = os.getenv("RESEND_WEBHOOK_SECRET", "").strip()
     # Firmowe Twilio (SMS / WhatsApp)
     twilio_account_sid: str = os.getenv("TWILIO_ACCOUNT_SID", "").strip()
     twilio_auth_token: str = os.getenv("TWILIO_AUTH_TOKEN", "").strip()

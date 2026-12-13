@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
+import json
 import re
+import time
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -16,6 +19,7 @@ from app.models import ProviderIn, RawPostIn
 from app.modules.aws_sync import push_event_to_aws_webservice, sync_providers_from_aws_webservice
 from app.modules.cleaner import test_clean_single_text
 from app.modules.crawler import ingest_raw_post, seed_sao_paulo_providers
+from app.modules.email_verification import handle_resend_event
 from app.modules.payments import (
     create_stripe_checkout_session,
     parse_stripe_event,
@@ -243,6 +247,64 @@ async def twilio_whatsapp_webhook(request: Request) -> Response:
     # Nie wysyłamy automatycznych odpowiedzi ani alertów WhatsApp/SMS.
     twiml = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
     return Response(content=twiml, media_type="application/xml")
+
+
+def _verify_resend_webhook_signature(
+    secret: str, svix_id: str, svix_timestamp: str,
+    svix_signature: str, raw_body: bytes,
+) -> bool:
+    """Podpis Svix używany przez Resend: HMAC-SHA256 nad
+    ``{svix-id}.{svix-timestamp}.{body}``, sekret ``whsec_<base64>``."""
+    if not (svix_id and svix_timestamp and svix_signature):
+        return False
+    try:
+        timestamp = int(svix_timestamp)
+    except ValueError:
+        return False
+    if abs(time.time() - timestamp) > 300:
+        return False
+    key_material = secret[len("whsec_"):] if secret.startswith("whsec_") else secret
+    try:
+        key = base64.b64decode(key_material)
+    except Exception:
+        return False
+    signed = f"{svix_id}.{svix_timestamp}.".encode("utf-8") + raw_body
+    expected = base64.b64encode(
+        hmac.new(key, signed, hashlib.sha256).digest()
+    ).decode("ascii")
+    for part in svix_signature.split():
+        version, _, signature = part.partition(",")
+        if version == "v1" and signature and hmac.compare_digest(signature, expected):
+            return True
+    return False
+
+
+@app.post("/api/webhooks/resend")
+async def resend_webhook(request: Request) -> Dict[str, Any]:
+    """Webhook Resend: bounce/complained/suppressed -> suppression list.
+
+    Fail-closed: bez RESEND_WEBHOOK_SECRET endpoint zwraca 503. W GitHub
+    Actions (brak publicznego endpointu) tę samą rolę pełni polling
+    statusów na początku cyklu (sync_resend_delivery_statuses).
+    """
+    if not settings.resend_webhook_secret:
+        raise HTTPException(status_code=503, detail="Resend webhook is not configured")
+    raw_body = await request.body()
+    if not _verify_resend_webhook_signature(
+        settings.resend_webhook_secret,
+        request.headers.get("svix-id", ""),
+        request.headers.get("svix-timestamp", ""),
+        request.headers.get("svix-signature", ""),
+        raw_body,
+    ):
+        raise HTTPException(status_code=403, detail="Invalid Resend webhook signature")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    return handle_resend_event(db, payload)
 
 
 @app.post("/api/import/whatsapp", dependencies=[Depends(require_admin)])

@@ -14,6 +14,7 @@ import httpx
 
 from app.config import ACTIVE_REGION, PROFESSIONS, settings
 from app.database import Database, utc_now_iso
+from app.modules.email_verification import pre_send_check, record_suppression
 from app.modules.payments import create_stripe_checkout_session, format_currency_amount
 
 BRAND_BLUE = "#1E7AFF"
@@ -541,6 +542,15 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
 
 def _dispatch_email(to_email: str, subject: str, html_body: str) -> str:
     """Wysyłka przez Twoje istniejące konto Resend lub skrzynkę Outlook SMTP (z inline logo)."""
+    mode, _message_id = _dispatch_email_with_id(to_email, subject, html_body)
+    return mode
+
+
+def _dispatch_email_with_id(
+    to_email: str, subject: str, html_body: str
+) -> Tuple[str, str]:
+    """Jak _dispatch_email, ale zwraca też ID wiadomości u dostawcy
+    (Resend), potrzebne do pollingu bounce/complained/suppressed."""
     if settings.email_provider == "resend" and settings.resend_api_key:
         payload: Dict[str, Any] = {
             "from": settings.email_from,
@@ -565,12 +575,17 @@ def _dispatch_email(to_email: str, subject: str, html_body: str) -> str:
         )
         if resp.status_code >= 400:
             raise RuntimeError(f"Resend API error {resp.status_code}: {resp.text}")
-        return "resend"
+        message_id = ""
+        try:
+            message_id = str((resp.json() or {}).get("id") or "")
+        except Exception:
+            message_id = ""
+        return "resend", message_id
 
     if settings.smtp_username and settings.smtp_password:
-        return _dispatch_outlook_smtp(to_email, subject, html_body)
+        return _dispatch_outlook_smtp(to_email, subject, html_body), ""
 
-    return "dry_run_no_mail_credentials"
+    return "dry_run_no_mail_credentials", ""
 
 
 def send_lead_email(
@@ -581,6 +596,29 @@ def send_lead_email(
     step: int = 1,
     weekly_count: int = 3,
 ) -> Dict[str, Any]:
+    # Ostatnia bramka przed wysyłką (też dla follow-upów i usługodawców
+    # znalezionych on-demand): suppression list + składnia/MX/SMTP probe.
+    # Adres odrzucony tutaj nie trafia do sent_emails, nie zużywa limitu
+    # dziennego i nie dostaje kolejnych maili z sekwencji.
+    allowed, verification = pre_send_check(
+        db, provider["email"], lead_id=lead["lead_id"],
+        provider_id=provider["provider_id"],
+    )
+    if not allowed:
+        return {
+            "email_id": "",
+            "lead_id": lead["lead_id"],
+            "provider_id": provider["provider_id"],
+            "provider_email": provider["email"],
+            "sequence_step": step,
+            "subject_version": "",
+            "subject": "",
+            "delivery_mode": "skipped_email_verification",
+            "skipped": True,
+            "skip_reason": verification.reason,
+            "verification": verification.as_dict(),
+        }
+
     email_id = f"eml_{uuid.uuid4().hex[:10]}"
     version, subject, html_body = render_email_step(
         email_id=email_id,
@@ -591,10 +629,43 @@ def send_lead_email(
         weekly_count=weekly_count,
     )
 
+    provider_message_id = ""
     if settings.dry_run:
         delivery_mode = "dry_run"
     else:
-        delivery_mode = _dispatch_email(provider["email"], subject, html_body)
+        try:
+            delivery_mode, provider_message_id = _dispatch_email_with_id(
+                provider["email"], subject, html_body
+            )
+        except RuntimeError as exc:
+            # Resend odrzucił adres odbiorcy (nieprawidłowy / suppressed):
+            # dopisujemy do suppression i pomijamy tylko tego usługodawcę,
+            # zamiast wywalać cały godzinny cykl. Inne błędy (auth, quota)
+            # propagujemy jak dotychczas.
+            message = str(exc).lower()
+            recipient_error = (
+                "invalid" in message and ("to" in message or "recipient" in message or "email" in message)
+            ) or "suppress" in message
+            if not recipient_error:
+                raise
+            reason = "resend_suppressed" if "suppress" in message else "user_unknown"
+            record_suppression(
+                db, provider["email"], reason, source="resend_api_error",
+                detail=str(exc)[:500],
+            )
+            return {
+                "email_id": "",
+                "lead_id": lead["lead_id"],
+                "provider_id": provider["provider_id"],
+                "provider_email": provider["email"],
+                "sequence_step": step,
+                "subject_version": version,
+                "subject": subject,
+                "delivery_mode": "skipped_email_verification",
+                "skipped": True,
+                "skip_reason": reason,
+                "verification": verification.as_dict(),
+            }
 
     db.execute(
         """
@@ -626,4 +697,6 @@ def send_lead_email(
         "subject_version": version,
         "subject": subject,
         "delivery_mode": delivery_mode,
+        "provider_message_id": provider_message_id,
+        "verification": verification.as_dict(),
     }
