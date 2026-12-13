@@ -269,6 +269,11 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
             else:
                 cleaned.has_location = False
 
+        # No exact publication date (source only indicated freshness, e.g. a
+        # search freshness window): keep the lead but cap its confidence.
+        if not str(post.get("post_date") or "").strip():
+            cleaned.confidence = min(float(cleaned.confidence), 0.70)
+
         lat, lng = _resolve_coordinates(cleaned.neighborhood, cleaned.city)
         lead_id = f"lead_{uuid.uuid4().hex[:8]}"
 
