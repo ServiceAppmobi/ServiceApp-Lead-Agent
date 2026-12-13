@@ -1661,3 +1661,31 @@ def test_scheduled_run_enables_free_and_public_web(monkeypatch) -> None:
     scheduled.public_web_search = False
     scheduled.free_web = False
     assert _resolve_crawler_flags(scheduled) == (False, False)
+
+
+def test_lead_offers_sent_from_new_lead_address(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules import sender
+
+    captured = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        def json(self):
+            return {"id": "msg_test"}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update(json or {})
+        return FakeResponse()
+
+    monkeypatch.setattr(settings, "email_provider", "resend")
+    monkeypatch.setattr(settings, "resend_api_key", "test-key")
+    monkeypatch.setattr(sender.httpx, "post", fake_post)
+    mode, _ = sender._dispatch_email_with_id(
+        "provider@example.com", "Novo pedido", "<p>oi</p>",
+        from_address=settings.lead_email_from,
+    )
+    assert mode == "resend"
+    assert "new.lead@serviceapp.mobi" in captured["from"]
+    assert "new.lead@serviceapp.mobi" in captured["reply_to"]

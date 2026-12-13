@@ -590,6 +590,12 @@ class Settings:
     email_from: str = os.getenv(
         "EMAIL_FROM", "ServiceApp <office@serviceapp.mobi>"
     )
+    # Oferty nowych leadów do usługodawców wysyłamy z dedykowanego adresu;
+    # raporty do Pawła zostają na email_from. Sekret LEAD_EMAIL_FROM w repo
+    # może nadpisać domyślną wartość.
+    lead_email_from: str = os.getenv(
+        "LEAD_EMAIL_FROM", "ServiceApp <new.lead@serviceapp.mobi>"
+    )
     # Weryfikacja adresów przed wysyłką (ochrona jakości domeny):
     # składnia + MX (DNS-over-HTTPS) + SMTP probe (RCPT TO, bez wysyłki),
     # suppression list i pauzy po soft bounce'ach w bazie SQLite.
