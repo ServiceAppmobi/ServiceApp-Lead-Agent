@@ -3,7 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Tuple
 
-from app.config import PROFESSIONS, find_service_area_city, settings
+from app.config import (
+    MAX_DAILY_EMAILS_HARD_CAP,
+    PROFESSIONS,
+    find_service_area_city,
+    settings,
+)
 from app.database import Database
 from app.modules.email_verification import pre_send_check
 
@@ -85,7 +90,8 @@ def verify_provider_can_receive(
        ``unverified`` (np. zablokowany port 25 w GitHub Actions) NIE
        odrzuca adresu. Adresy osobiste (Gmail itd.) są akceptowane.
     3. Czy nie dostał już dzisiaj maila (max 1 mail/dzień na usługodawcę).
-    4. Czy nie przekroczono dziennego limitu domeny (MAX_DAILY_EMAILS).
+    4. Czy nie przekroczono dziennego limitu regionu (MAX_DAILY_EMAILS,
+       twardy cap 20/dzień osobno dla São Paulo i Rio de Janeiro).
     5. Czy jesteśmy w oknie 8:00 - 20:00 czasu lokalnego (BRT) (jeśli ENFORCE_SEND_HOURS=true).
     """
     email = provider["email"].lower().strip()
@@ -110,7 +116,10 @@ def verify_provider_can_receive(
         "SELECT COUNT(*) as cnt FROM sent_emails WHERE sent_at >= ?",
         (day_ago,),
     )
-    if total_today and total_today["cnt"] >= settings.max_daily_emails:
+    # Licznik z bazy aktywnego regionu: São Paulo i Rio mają osobne bazy,
+    # więc limit 20/dzień obowiązuje osobno dla każdego regionu.
+    daily_limit = min(settings.max_daily_emails, MAX_DAILY_EMAILS_HARD_CAP)
+    if total_today and total_today["cnt"] >= daily_limit:
         return False, "global_daily_limit_reached"
 
     if settings.enforce_send_hours:

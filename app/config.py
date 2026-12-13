@@ -553,6 +553,21 @@ def _env_bool(name: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
+# Twardy limit wysyłki: max 20 e-maili dziennie na region (São Paulo
+# i Rio de Janeiro mają osobne bazy, więc licznik dzienny w verifierze
+# liczony jest osobno dla każdego regionu). Wartość z env/sekretu
+# MAX_DAILY_EMAILS może limit tylko obniżyć — nigdy podnieść powyżej 20,
+# więc np. sekret ustawiony na 50 i tak daje skuteczny limit 20.
+MAX_DAILY_EMAILS_HARD_CAP = 20
+
+
+def _max_daily_emails() -> int:
+    return min(
+        int(os.getenv("MAX_DAILY_EMAILS", str(MAX_DAILY_EMAILS_HARD_CAP))),
+        MAX_DAILY_EMAILS_HARD_CAP,
+    )
+
+
 @dataclass
 class Settings:
     dry_run: bool = _env_bool("DRY_RUN", True)
@@ -568,7 +583,7 @@ class Settings:
     default_timezone: str = os.getenv("DEFAULT_TIMEZONE", "America/Sao_Paulo")
     lead_price_brl: int = int(os.getenv("LEAD_PRICE_BRL", "30"))
     min_estimated_value_brl: int = int(os.getenv("MIN_ESTIMATED_VALUE_BRL", "120"))
-    max_daily_emails: int = int(os.getenv("MAX_DAILY_EMAILS", "100"))
+    max_daily_emails: int = _max_daily_emails()
     max_providers_per_lead: int = int(os.getenv("MAX_PROVIDERS_PER_LEAD", "3"))
     # On-demand provider web search for leads with no database match.
     enable_provider_web_search: bool = _env_bool("ENABLE_PROVIDER_WEB_SEARCH", True)
@@ -656,6 +671,12 @@ class Settings:
     database_path: str = os.getenv(
         "DATABASE_PATH", f"./{ACTIVE_REGION.database_filename}"
     )
+
+    def __post_init__(self) -> None:
+        # Twardy cap także przy bezpośrednim Settings(max_daily_emails=...).
+        self.max_daily_emails = min(
+            int(self.max_daily_emails), MAX_DAILY_EMAILS_HARD_CAP
+        )
 
 
 settings = Settings()
