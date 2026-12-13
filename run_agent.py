@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import sqlite3
+import subprocess
+import sys
 
 import httpx
 
-from app.config import settings
+from app.config import ACTIVE_REGION, REGIONS, settings
 from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
 from app.modules.reporting import (
@@ -41,6 +45,115 @@ def _resolve_crawler_flags(args) -> tuple[bool, bool]:
     return public_web, free_web
 
 
+def _restore_region_database(main_db_path: str, region_db_path: str, region_key: str) -> None:
+    """Restore a regional SQLite DB stored as a blob in the cached main DB.
+
+    The existing GitHub Actions workflow caches only serviceapp_leads.db, so
+    the Rio database is persisted inside that cached file between scheduled
+    runs. If the workflow cache is later extended to the Rio file itself,
+    the on-disk file simply takes precedence.
+    """
+    if os.path.exists(region_db_path) or not os.path.exists(main_db_path):
+        return
+    try:
+        with sqlite3.connect(main_db_path) as conn:
+            row = conn.execute(
+                "SELECT data FROM region_state_blobs WHERE region = ?", (region_key,)
+            ).fetchone()
+    except sqlite3.Error:
+        return
+    if row and row[0]:
+        with open(region_db_path, "wb") as fh:
+            fh.write(row[0])
+
+
+def _store_region_database(main_db_path: str, region_db_path: str, region_key: str) -> None:
+    if not os.path.exists(region_db_path):
+        return
+    with open(region_db_path, "rb") as fh:
+        data = fh.read()
+    with sqlite3.connect(main_db_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS region_state_blobs ("
+            "region TEXT PRIMARY KEY, data BLOB NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO region_state_blobs (region, data, updated_at) VALUES (?, ?, datetime('now')) "
+            "ON CONFLICT(region) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
+            (region_key, data),
+        )
+        conn.commit()
+
+
+def _run_other_regions(args) -> dict:
+    """Run the Rio agent after São Paulo in the same scheduled invocation.
+
+    The existing workflow calls run_agent.py once every 4 hours (9/12/15/18
+    BRT, report at 18:00). Without a workflow change, the Rio run is spawned
+    here as a subprocess with its own region, database and report, reusing
+    exactly the same flags (sources, followups, report e-mail).
+    """
+    scheduled = any((
+        args.gemini_search, args.google_news_rss, args.bluesky, args.threads,
+        args.reddit, args.followups, args.sync_aws, bool(args.report_email.strip()),
+    ))
+    if (
+        not scheduled or args.region or os.getenv("LEAD_AGENT_REGION")
+        or os.getenv("LEAD_AGENT_REGIONS", "").strip().lower() in ("sao_paulo", "sp", "single")
+        or args.test_email.strip()
+    ):
+        return {}
+    results = {}
+    for region_key, region in REGIONS.items():
+        if region_key == ACTIVE_REGION.key:
+            continue
+        region_db_path = os.path.join(
+            os.path.dirname(os.path.abspath(settings.database_path)),
+            region.database_filename,
+        )
+        _restore_region_database(settings.database_path, region_db_path, region_key)
+        env = {
+            **os.environ,
+            "LEAD_AGENT_REGION": region_key,
+            "DATABASE_PATH": region_db_path,
+        }
+        cmd = [sys.executable, os.path.abspath(__file__), "--region", region_key]
+        for flag, enabled in (
+            ("--demo", args.demo),
+            ("--gemini-search", args.gemini_search),
+            ("--google-news-rss", args.google_news_rss),
+            ("--bluesky", args.bluesky),
+            ("--threads", args.threads),
+            ("--sync-aws", args.sync_aws),
+            ("--followups", args.followups),
+        ):
+            if enabled:
+                cmd.append(flag)
+        if args.free_web is not None:
+            cmd.append("--free-web" if args.free_web else "--no-free-web")
+        if args.public_web_search is not None:
+            cmd.append(
+                "--public-web-search" if args.public_web_search
+                else "--no-public-web-search"
+            )
+        if args.report_email.strip():
+            cmd.extend(["--report-email", args.report_email.strip()])
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        _store_region_database(settings.database_path, region_db_path, region_key)
+        results[region_key] = {
+            "returncode": proc.returncode,
+            "stdout_tail": proc.stdout[-2000:],
+            "stderr_tail": proc.stderr[-2000:],
+        }
+        if proc.returncode != 0:
+            print(
+                f"[run_agent] region {region_key} failed rc={proc.returncode}: "
+                f"{proc.stderr[-500:]}",
+                file=sys.stderr,
+            )
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ServiceApp Lead Agent — standalone runner (AWS cron / GitHub Actions)."
@@ -65,7 +178,20 @@ def main() -> None:
     parser.add_argument("--followups", action="store_true", help="Wyślij zaległe Mail 2 (+24h) i Mail 3 (+72h)")
     parser.add_argument("--test-email", default="", help="Wyślij 1 próbnego maila na podany adres i zakończ")
     parser.add_argument("--report-email", default="", help="Wyślij raport dzienny z wynikami na podany adres e-mail")
+    parser.add_argument(
+        "--region", default="", choices=("", *REGIONS),
+        help="Region agenta (domyślnie sao_paulo; bez --region przebieg harmonogramowy "
+             "uruchamia też Rio de Janeiro jako drugi region)",
+    )
     args = parser.parse_args()
+
+    if args.region and args.region != ACTIVE_REGION.key:
+        # Region is selected at import time (config constants), so re-exec
+        # with the env var set; DATABASE_PATH defaults to the region file.
+        env = {**os.environ, "LEAD_AGENT_REGION": args.region}
+        env.pop("DATABASE_PATH", None)
+        proc = subprocess.run([sys.executable, os.path.abspath(__file__), *sys.argv[1:]], env=env)
+        raise SystemExit(proc.returncode)
 
     if args.test_email.strip():
         match = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", args.test_email)
@@ -75,9 +201,9 @@ def main() -> None:
         sample_lead = {
             "lead_id": "lead_sp_test1",
             "service_category": "encanador",
-            "service_detail": "Vazamento forte no cano embaixo da pia da cozinha em Pinheiros",
-            "city": "São Paulo",
-            "neighborhood": "Pinheiros",
+            "service_detail": "Vazamento forte no cano embaixo da pia da cozinha",
+            "city": ACTIVE_REGION.main_city,
+            "neighborhood": next(iter(ACTIVE_REGION.neighborhoods)),
             "urgency": "urgente",
             "language": "pt",
             "estimated_value_brl": 350,
@@ -171,6 +297,10 @@ def main() -> None:
                 crawl_sources=report.get("cycle", {}).get("crawl_sources", {}),
                 cycle=report["cycle"],
             )
+
+    other_regions = _run_other_regions(args)
+    if other_regions:
+        report["other_regions"] = other_regions
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
 

@@ -340,6 +340,162 @@ SAO_PAULO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
     "Santa Isabel": (-23.31720, -46.22370),
 }
 
+# Rio de Janeiro neighbourhoods (bairros) with approximate coordinates.
+RIO_DE_JANEIRO_NEIGHBORHOODS: Dict[str, Tuple[float, float]] = {
+    "Centro": (-22.9068, -43.1729),
+    "Lapa": (-22.9139, -43.1797),
+    "Catete": (-22.9258, -43.1770),
+    "Flamengo": (-22.9329, -43.1753),
+    "Botafogo": (-22.9456, -43.1827),
+    "Humaitá": (-22.9547, -43.1969),
+    "Urca": (-22.9492, -43.1659),
+    "Copacabana": (-22.9711, -43.1822),
+    "Ipanema": (-22.9838, -43.2046),
+    "Leblon": (-22.9846, -43.2239),
+    "Gávea": (-22.9806, -43.2436),
+    "Jardim Botânico": (-22.9679, -43.2245),
+    "Lagoa": (-22.9700, -43.2050),
+    "São Cristóvão": (-22.8989, -43.2211),
+    "Tijuca": (-22.9249, -43.2324),
+    "Vila Isabel": (-22.9156, -43.2486),
+    "Andaraí": (-22.9233, -43.2489),
+    "Grajaú": (-22.9239, -43.2656),
+    "Méier": (-22.9025, -43.2794),
+    "Engenho Novo": (-22.9028, -43.2622),
+    "Ilha do Governador": (-22.8099, -43.2105),
+    "Penha": (-22.8447, -43.2756),
+    "Ramos": (-22.8558, -43.2564),
+    "Irajá": (-22.8314, -43.3303),
+    "Madureira": (-22.8725, -43.3381),
+    "Cascadura": (-22.8819, -43.3303),
+    "Pavuna": (-22.8089, -43.3569),
+    "Anchieta": (-22.8264, -43.4056),
+    "Guadalupe": (-22.8397, -43.3819),
+    "Deodoro": (-22.8558, -43.3836),
+    "Marechal Hermes": (-22.8611, -43.3839),
+    "Vila Valqueire": (-22.8858, -43.3597),
+    "Jacarepaguá": (-22.9606, -43.3638),
+    "Taquara": (-22.9219, -43.3722),
+    "Freguesia": (-22.9394, -43.3419),
+    "Pechincha": (-22.9236, -43.3547),
+    "Anil": (-22.9611, -43.3353),
+    "Curicica": (-22.9417, -43.3853),
+    "Barra da Tijuca": (-23.0004, -43.3659),
+    "Recreio dos Bandeirantes": (-23.0215, -43.4700),
+    "Vargem Grande": (-22.9903, -43.5000),
+    "Guaratiba": (-23.0250, -43.5950),
+    "Campo Grande": (-22.9035, -43.5597),
+    "Cosmos": (-22.9083, -43.6056),
+    "Inhoaíba": (-22.9036, -43.5806),
+    "Paciência": (-22.9153, -43.6353),
+    "Santa Cruz": (-22.9200, -43.6850),
+    "Bangu": (-22.8789, -43.4653),
+    "Senador Camará": (-22.8917, -43.4917),
+    "Padre Miguel": (-22.8789, -43.4472),
+    "Realengo": (-22.8792, -43.4336),
+    "Sulacap": (-22.8917, -43.3833),
+}
+
+# Municipal seats of the Rio de Janeiro metropolitan area (Grande Rio /
+# Baixada Fluminense + Leste Fluminense), Rio de Janeiro + 50 km.
+RIO_DE_JANEIRO_CENTER = (-22.9068, -43.1729)
+RIO_DE_JANEIRO_SEARCH_RADIUS_KM = 50.0
+RIO_DE_JANEIRO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
+    "Rio de Janeiro": (-22.9068, -43.1729),
+    "Niterói": (-22.8832, -43.1034),
+    "São Gonçalo": (-22.8268, -43.0634),
+    "Duque de Caxias": (-22.7856, -43.3117),
+    "Nova Iguaçu": (-22.7592, -43.4511),
+    "Belford Roxo": (-22.7642, -43.3993),
+    "São João de Meriti": (-22.8036, -43.3729),
+    "Nilópolis": (-22.8089, -43.4139),
+    "Mesquita": (-22.7826, -43.4297),
+    "Queimados": (-22.7158, -43.5553),
+    "Japeri": (-22.6431, -43.6531),
+    "Itaboraí": (-22.7447, -42.8594),
+    "Maricá": (-22.9194, -42.8186),
+    "Magé": (-22.6527, -43.0319),
+    "Guapimirim": (-22.5361, -42.9819),
+    "Itaguaí": (-22.8522, -43.7755),
+    "Seropédica": (-22.7442, -43.7036),
+    "Paracambi": (-22.6086, -43.7097),
+    "Tanguá": (-22.7306, -42.7131),
+    "Cachoeiras de Macacu": (-22.4628, -42.6531),
+    "Rio Bonito": (-22.7106, -42.6261),
+}
+
+
+@dataclass(frozen=True)
+class RegionConfig:
+    key: str
+    label: str
+    main_city: str
+    abbreviation: str
+    center: Tuple[float, float]
+    cities: Dict[str, Tuple[float, float]]
+    neighborhoods: Dict[str, Tuple[float, float]]
+    geo_terms: Tuple[str, ...]
+    city_aliases: Dict[str, str]
+    reddit_subreddits: Tuple[str, ...]
+    main_subreddit: str
+    phone_area_code: str
+    database_filename: str
+
+
+REGIONS: Dict[str, RegionConfig] = {
+    "sao_paulo": RegionConfig(
+        key="sao_paulo",
+        label="São Paulo + 50 km",
+        main_city="São Paulo",
+        abbreviation="SP",
+        center=SAO_PAULO_CENTER,
+        cities=SAO_PAULO_AREA_CITIES,
+        neighborhoods=SAO_PAULO_NEIGHBORHOODS,
+        geo_terms=(
+            "são paulo", "sao paulo", "sampa", "zona sul", "zona oeste",
+            "zona leste", "zona norte", "abc paulista", "abc",
+        ),
+        city_aliases={"Embu": "Embu das Artes"},
+        reddit_subreddits=("saopaulo", "brasil", "AskBrazil", "expats"),
+        main_subreddit="saopaulo",
+        phone_area_code="11",
+        database_filename="serviceapp_leads.db",
+    ),
+    "rio_de_janeiro": RegionConfig(
+        key="rio_de_janeiro",
+        label="Rio de Janeiro + 50 km",
+        main_city="Rio de Janeiro",
+        abbreviation="RJ",
+        center=RIO_DE_JANEIRO_CENTER,
+        cities=RIO_DE_JANEIRO_AREA_CITIES,
+        neighborhoods=RIO_DE_JANEIRO_NEIGHBORHOODS,
+        geo_terms=(
+            "rio de janeiro", "zona sul", "zona oeste", "zona norte",
+            "baixada fluminense", "grande rio",
+            "região metropolitana do rio", "regiao metropolitana do rio",
+        ),
+        city_aliases={},
+        reddit_subreddits=("riodejaneiro", "brasil", "AskBrazil", "expats"),
+        main_subreddit="riodejaneiro",
+        phone_area_code="21",
+        database_filename="serviceapp_leads_rio.db",
+    ),
+}
+
+
+def _active_region() -> RegionConfig:
+    key = os.getenv("LEAD_AGENT_REGION", "sao_paulo").strip().lower()
+    key = {"sp": "sao_paulo", "rj": "rio_de_janeiro", "rio": "rio_de_janeiro"}.get(key, key)
+    return REGIONS.get(key, REGIONS["sao_paulo"])
+
+
+ACTIVE_REGION = _active_region()
+REGION_CITIES = ACTIVE_REGION.cities
+REGION_NEIGHBORHOODS = ACTIVE_REGION.neighborhoods
+REGION_MAIN_CITY = ACTIVE_REGION.main_city
+REGION_LABEL = ACTIVE_REGION.label
+REGION_ABBREVIATION = ACTIVE_REGION.abbreviation
+
 
 def _normalize_place_name(value: str) -> str:
     decomposed = unicodedata.normalize("NFKD", value.casefold())
@@ -347,12 +503,13 @@ def _normalize_place_name(value: str) -> str:
     return re.sub(r"\s+", " ", ascii_name).strip()
 
 
-def find_service_area_city(text: str) -> str:
+def find_service_area_city(text: str, region: RegionConfig | None = None) -> str:
+    region = region or ACTIVE_REGION
     normalized_text = _normalize_place_name(text or "")
-    aliases = {"Embu": "Embu das Artes"}
+    aliases = region.city_aliases
     city_names = sorted(
-        [*SAO_PAULO_AREA_CITIES, *aliases],
-        key=lambda name: (name == "São Paulo", -len(name)),
+        [*region.cities, *aliases],
+        key=lambda name: (name == region.main_city, -len(name)),
     )
     for name in city_names:
         normalized_name = _normalize_place_name(name)
@@ -405,7 +562,8 @@ class Settings:
     public_base_url: str = os.getenv(
         "PUBLIC_BASE_URL", "http://127.0.0.1:8000"
     ).rstrip("/")
-    default_city: str = os.getenv("DEFAULT_CITY", "São Paulo")
+    region: str = ACTIVE_REGION.key
+    default_city: str = os.getenv("DEFAULT_CITY", ACTIVE_REGION.main_city)
     default_country: str = os.getenv("DEFAULT_COUNTRY", "Brasil")
     default_timezone: str = os.getenv("DEFAULT_TIMEZONE", "America/Sao_Paulo")
     lead_price_brl: int = int(os.getenv("LEAD_PRICE_BRL", "30"))
@@ -457,7 +615,9 @@ class Settings:
     reddit_client_secret: str = os.getenv("REDDIT_CLIENT_SECRET", "").strip()
     brave_search_api_key: str = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
     serper_api_key: str = os.getenv("SERPER_API_KEY", "").strip()
-    database_path: str = os.getenv("DATABASE_PATH", "./serviceapp_leads.db")
+    database_path: str = os.getenv(
+        "DATABASE_PATH", f"./{ACTIVE_REGION.database_filename}"
+    )
 
 
 settings = Settings()

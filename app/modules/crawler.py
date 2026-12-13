@@ -14,10 +14,11 @@ from urllib.parse import quote, urlparse
 import httpx
 
 from app.config import (
+    ACTIVE_REGION,
     INTENT_KEYWORDS,
     PROFESSIONS,
-    SAO_PAULO_AREA_CITIES,
-    SAO_PAULO_NEIGHBORHOODS,
+    REGION_CITIES,
+    REGION_NEIGHBORHOODS,
     find_service_area_city,
     matches_service_keyword,
     _normalize_place_name,
@@ -69,7 +70,7 @@ def _rotating_city_groups(
     offset: int = 0, now_utc: Optional[datetime] = None,
 ) -> List[List[str]]:
     now = now_utc or datetime.now(timezone.utc)
-    cities = list(SAO_PAULO_AREA_CITIES)
+    cities = list(REGION_CITIES)
     groups = [cities[start:start + 4] for start in range(0, len(cities), 4)]
     daily_slot = min(3, max(0, (now.hour - 12) // 3))
     slot = now.toordinal() * 4 + daily_slot
@@ -148,30 +149,33 @@ def crawl_demo_sao_paulo_batch(db: Database) -> List[str]:
     return inserted_ids
 
 
-_REDDIT_SUBREDDITS = ("saopaulo", "brasil", "AskBrazil", "expats")
+_REDDIT_SUBREDDITS = ACTIVE_REGION.reddit_subreddits
 
-_REDDIT_GLOBAL_QUERIES = (
-    ("eletricista São Paulo", "pt"),
-    ("encanador São Paulo", "pt"),
-    ("diarista São Paulo", "pt"),
-    ("ar condicionado São Paulo", "pt"),
-    ("pintor pedreiro São Paulo", "pt"),
-    ("indica São Paulo", "pt"),
-    ("looking for São Paulo", "en"),
+_REDDIT_GLOBAL_QUERIES = tuple(
+    (f"{service} {ACTIVE_REGION.main_city}", lang)
+    for service, lang in (
+        ("eletricista", "pt"),
+        ("encanador", "pt"),
+        ("diarista", "pt"),
+        ("ar condicionado", "pt"),
+        ("pintor pedreiro", "pt"),
+        ("indica", "pt"),
+        ("looking for", "en"),
+    )
 )
 
 _REDDIT_PULLPUSH_QUERIES = (
-    ("saopaulo", "indica"),
-    ("saopaulo", "eletricista"),
-    ("saopaulo", "encanador"),
-    ("saopaulo", "diarista"),
-    ("brasil", "Sao Paulo"),
-    ("expats", "Sao Paulo"),
+    (ACTIVE_REGION.main_subreddit, "indica"),
+    (ACTIVE_REGION.main_subreddit, "eletricista"),
+    (ACTIVE_REGION.main_subreddit, "encanador"),
+    (ACTIVE_REGION.main_subreddit, "diarista"),
+    ("brasil", ACTIVE_REGION.main_city),
+    ("expats", ACTIVE_REGION.main_city),
 )
 
 
 def _service_request_rejection(text: str, require_geo: bool = True) -> str:
-    """Sprawdza, czy tekst zawiera intencję zakupową, słowo kluczowe usługi oraz (opcjonalnie) lokalizację SP."""
+    """Sprawdza, czy tekst zawiera intencję zakupową, słowo kluczowe usługi oraz (opcjonalnie) lokalizację regionu."""
     if len((text or "").strip()) < 10:
         return "short_text"
 
@@ -241,12 +245,15 @@ def _service_request_rejection(text: str, require_geo: bool = True) -> str:
         return ""
 
     neighborhood_terms = [
-        n.lower() for n in SAO_PAULO_NEIGHBORHOODS.keys() if n.lower() != "centro"
+        n.lower() for n in REGION_NEIGHBORHOODS.keys() if n.lower() != "centro"
     ]
-    neighborhood_terms.extend(("centro de são paulo", "centro de sao paulo", "centro sp"))
+    neighborhood_terms.extend((
+        f"centro de {ACTIVE_REGION.main_city.lower()}",
+        f"centro {ACTIVE_REGION.abbreviation.lower()}",
+    ))
     has_location = (
-        any(term in lower_text for term in _BLUESKY_SP_GEO_TERMS)
-        or bool(re.search(r"\bsp\b", lower_text))
+        any(term in lower_text for term in ACTIVE_REGION.geo_terms)
+        or bool(re.search(rf"\b{ACTIVE_REGION.abbreviation.lower()}\b", lower_text))
         or any(nb in lower_text for nb in neighborhood_terms)
         or bool(find_service_area_city(text))
     )
@@ -541,7 +548,7 @@ def _ingest_reddit_items(
         full_text = f"{title}. {body}".strip(". ").strip()
 
         sub = str(d.get("subreddit") or default_sub or "").strip()
-        require_geo = sub.lower() != "saopaulo"
+        require_geo = sub.lower() != ACTIVE_REGION.main_subreddit
         reason = _service_request_rejection(full_text, require_geo=require_geo)
         if reason:
             stats.reject(reason)
@@ -567,8 +574,8 @@ def _ingest_reddit_items(
             author_name=author[:80],
             author_url=author_url[:300],
             language=lang,
-            location_city="São Paulo" if sub.lower() == "saopaulo" else "",
-            location_evidence="Reddit r/saopaulo community" if sub.lower() == "saopaulo" else "",
+            location_city=ACTIVE_REGION.main_city if sub.lower() == ACTIVE_REGION.main_subreddit else "",
+            location_evidence=f"Reddit r/{ACTIVE_REGION.main_subreddit} community" if sub.lower() == ACTIVE_REGION.main_subreddit else "",
             post_date=post_date,
         )
         raw_id = _ingest_candidate(db, post, stats)
@@ -585,8 +592,8 @@ def crawl_public_reddit_saopaulo(
 ) -> List[str]:
     """
     Rozszerzony crawler Reddit:
-    - Subreddity: r/saopaulo, r/brasil, r/AskBrazil, r/expats
-    - Globalne wyszukiwanie fraz dla São Paulo
+    - Subreddity: główny subreddit regionu, r/brasil, r/AskBrazil, r/expats
+    - Globalne wyszukiwanie fraz dla aktywnego regionu
     - OAuth2 (`oauth.reddit.com`), jeśli podano `REDDIT_CLIENT_ID`/`SECRET`,
       lub publiczny JSON z automatycznym fallbackiem na PullPush API przy blokadzie 403/429.
     """
@@ -698,7 +705,7 @@ def crawl_free_web_saopaulo(
     db: Database, max_per_profession: int = 12, stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
-    Crawler webowy dla zawodów w São Paulo: korzysta z Brave Search API lub Serper.dev,
+    Crawler webowy dla zawodów w aktywnym regionie: korzysta z Brave Search API lub Serper.dev,
     jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML
     (bez klucza API). Wyniki przechodzą ten sam filtr intencji/usługi/lokalizacji
     co inne źródła; brak dokładnej daty obniża pewność leada (cleaner), zamiast
@@ -708,12 +715,12 @@ def crawl_free_web_saopaulo(
     stats = stats or CrawlStats()
     planned = [
         (slug, f'("procuro" OR "preciso" OR "alguém indica" OR "quem indica" OR "urgente") '
-               f'"{cfg.label_pt.lower()}" "São Paulo"')
+               f'"{cfg.label_pt.lower()}" "{ACTIVE_REGION.main_city}"')
         for slug, cfg in PROFESSIONS.items()
     ]
     planned.extend(
         (f"facebook{index + 1}", query)
-        for index, query in enumerate(_facebook_search_queries('"São Paulo" OR "Guarulhos" OR "Osasco"'))
+        for index, query in enumerate(_facebook_search_queries(" OR ".join(f'"{city}"' for city in list(REGION_CITIES)[:3])))
     )
     for slug, query in planned:
         stats.queries.append(query)
@@ -731,9 +738,9 @@ def crawl_free_web_saopaulo(
                 stats.reject(reason)
                 continue
             post = RawPostIn(
-                source=f"FreeWeb SP ({slug})",
+                source=f"FreeWeb {ACTIVE_REGION.abbreviation} ({slug})",
                 text=full_text[:1000],
-                author_name="Cliente Web SP",
+                author_name=f"Cliente Web {ACTIVE_REGION.abbreviation}",
                 author_url=hit["url"],
                 language="pt",
                 location_city=find_service_area_city(full_text),
@@ -799,11 +806,11 @@ def _candidate_location(
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
     if host in ("reddit.com", "www.reddit.com", "old.reddit.com") and re.match(
-        r"^/r/saopaulo/comments/[^/]+", parsed.path, re.IGNORECASE,
+        rf"^/r/{ACTIVE_REGION.main_subreddit}/comments/[^/]+", parsed.path, re.IGNORECASE,
     ):
-        if city and city != "São Paulo":
+        if city and city != ACTIVE_REGION.main_city:
             return "", ""
-        return "São Paulo", "Reddit r/saopaulo community"
+        return ACTIVE_REGION.main_city, f"Reddit r/{ACTIVE_REGION.main_subreddit} community"
 
     evidence = str(item.get("location_evidence") or "").strip()
     evidence_url = str(item.get("location_evidence_url") or "").strip()
@@ -1026,7 +1033,7 @@ def crawl_google_news_rss_saopaulo(
 ) -> List[str]:
     """
     Darmowy monitor publicznych wzmianek w Google News RSS (ten sam mechanizm co Social-Groups-Bot),
-    skupiony na zapytaniach o fachowców w São Paulo (0 zł, bez blokad 403).
+    skupiony na zapytaniach o fachowców w aktywnym regionie (0 zł, bez blokad 403).
     """
     inserted_ids: List[str] = []
     stats = stats or CrawlStats()
@@ -1089,9 +1096,9 @@ def crawl_google_news_rss_saopaulo(
                 stats.reject(reason)
                 continue
             post = RawPostIn(
-                source="GoogleNews RSS (SP)",
+                source=f"GoogleNews RSS ({ACTIVE_REGION.abbreviation})",
                 text=text[:1000],
-                author_name="Cliente SP",
+                author_name=f"Cliente {ACTIVE_REGION.abbreviation}",
                 author_url=link[:300],
                 language="pt",
                 post_date=published.strftime("%Y-%m-%d") if published else "",
@@ -1105,26 +1112,17 @@ def crawl_google_news_rss_saopaulo(
 
 BLUESKY_SEARCH_URL = "https://api.bsky.app/xrpc/app.bsky.feed.searchPosts"
 
+_BLUESKY_SERVICES = (
+    "eletricista", "encanador", "diarista", "ar condicionado", "chaveiro",
+    "marido de aluguel", "pintor", "pedreiro", "mecânico", "frete mudança",
+    "carreto", "veterinário", "jardineiro", "conserto celular",
+)
 _BLUESKY_QUERIES = [
-    ("indicasky sp", "pt"),
-    ("indicasky São Paulo", "pt"),
-    ("eletricista sp", "pt"),
-    ("eletricista São Paulo", "pt"),
-    ("encanador sp", "pt"),
-    ("encanador São Paulo", "pt"),
-    ("diarista sp", "pt"),
-    ("ar condicionado sp", "pt"),
-    ("chaveiro sp", "pt"),
-    ("marido de aluguel sp", "pt"),
-    ("pintor sp", "pt"),
-    ("pedreiro sp", "pt"),
-    ("mecânico sp", "pt"),
-    ("frete mudança sp", "pt"),
-    ("carreto sp", "pt"),
-    ("veterinário sp", "pt"),
-    ("jardineiro sp", "pt"),
-    ("conserto celular sp", "pt"),
-    ("looking for sao paulo", "en"),
+    (f"indicasky {ACTIVE_REGION.abbreviation.lower()}", "pt"),
+    (f"indicasky {ACTIVE_REGION.main_city}", "pt"),
+    *[(f"{service} {ACTIVE_REGION.abbreviation.lower()}", "pt") for service in _BLUESKY_SERVICES],
+    *[(f"{service} {ACTIVE_REGION.main_city}", "pt") for service in _BLUESKY_SERVICES],
+    (f"looking for {ACTIVE_REGION.main_city}", "en"),
 ]
 
 
@@ -1139,7 +1137,7 @@ def _expanded_bluesky_queries(now_utc: Optional[datetime] = None) -> List[tuple[
         "indicasky", "quem indica", "me indiquem", "vazamento na pia",
         "cano estourou", "disjuntor", "socorro chaveiro", "preciso consertar",
     ))
-    nearby_cities = [city for city in SAO_PAULO_AREA_CITIES if city != "São Paulo"]
+    nearby_cities = [city for city in REGION_CITIES if city != ACTIVE_REGION.main_city]
     batch_size = 14
     batch_count = (len(nearby_cities) + batch_size - 1) // batch_size
     current_hour = (now_utc or datetime.now(timezone.utc)).hour
@@ -1232,18 +1230,6 @@ _BLUESKY_ENGLISH_SERVICE_TERMS = (
     "vet",
 )
 
-_BLUESKY_SP_GEO_TERMS = (
-    "são paulo",
-    "sao paulo",
-    "sampa",
-    "zona sul",
-    "zona oeste",
-    "zona leste",
-    "zona norte",
-    "abc",
-)
-
-
 def _bsky_post_rejection(
     handle: str,
     text: str,
@@ -1251,7 +1237,7 @@ def _bsky_post_rejection(
     created_at: str,
     max_age_days: int,
 ) -> str:
-    """Waliduje, czy wpis z Bluesky to świeża, autentyczna prośba klienta z São Paulo."""
+    """Waliduje, czy wpis z Bluesky to świeża, autentyczna prośba klienta z aktywnego regionu."""
     if len(text) < 20 or not created_at:
         return "short_or_undated"
 
@@ -1357,7 +1343,7 @@ def crawl_bluesky_saopaulo(
 
             post_url = _build_bsky_post_url(uri, handle)
             raw_post = RawPostIn(
-                source=f"Bluesky SP ({created_at[:10]})",
+                source=f"Bluesky {ACTIVE_REGION.abbreviation} ({created_at[:10]})",
                 text=text[:1000],
                 author_name=(display_name or handle or "Cliente Bluesky")[:80],
                 author_url=post_url[:300],
@@ -1371,21 +1357,26 @@ def crawl_bluesky_saopaulo(
     return inserted_ids
 
 
-_THREADS_QUERIES = (
-    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (eletricista OR encanador OR chaveiro) ("São Paulo" OR "SP")',
-    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (diarista OR faxineira OR "ar condicionado" OR "marido de aluguel") ("São Paulo" OR "SP")',
-    '(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (pintor OR pedreiro OR reforma OR frete OR mudança OR mecânico) ("São Paulo" OR "SP")',
-    '(site:threads.com OR site:threads.net) ("looking for" OR "anyone recommend") (electrician OR plumber OR cleaner OR handyman) "Sao Paulo"',
-)
+def _threads_base_queries() -> tuple[str, ...]:
+    place = f'("{ACTIVE_REGION.main_city}" OR "{ACTIVE_REGION.abbreviation}")'
+    return (
+        f'(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (eletricista OR encanador OR chaveiro) {place}',
+        f'(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (diarista OR faxineira OR "ar condicionado" OR "marido de aluguel") {place}',
+        f'(site:threads.com OR site:threads.net) ("alguém indica" OR "preciso de" OR "indicação") (pintor OR pedreiro OR reforma OR frete OR mudança OR mecânico) {place}',
+        f'(site:threads.com OR site:threads.net) ("looking for" OR "anyone recommend") (electrician OR plumber OR cleaner OR handyman) "{ACTIVE_REGION.main_city}"',
+    )
 
 
 def _threads_queries_for_area() -> tuple[str, ...]:
     groups = _rotating_city_groups()
     queries = []
-    for index, query in enumerate(_THREADS_QUERIES):
+    for index, query in enumerate(_threads_base_queries()):
         city_terms = " OR ".join(f'"{city}"' for city in groups[index % 2])
-        query = query.replace('("São Paulo" OR "SP")', f'({city_terms} OR "SP")')
-        query = query.replace('"Sao Paulo"', f"({city_terms})")
+        query = query.replace(
+            f'("{ACTIVE_REGION.main_city}" OR "{ACTIVE_REGION.abbreviation}")',
+            f'({city_terms} OR "{ACTIVE_REGION.abbreviation}")',
+        )
+        query = query.replace(f'"{ACTIVE_REGION.main_city}"', f"({city_terms})")
         queries.append(query)
     return tuple(queries)
 
@@ -1400,13 +1391,13 @@ def _is_threads_url(url: str) -> bool:
 
 def _extract_threads_author(url: str) -> str:
     m = re.search(r"threads\.(?:com|net)/(@[A-Za-z0-9._]+)", url or "", re.IGNORECASE)
-    return m.group(1) if m else "Cliente Threads SP"
+    return m.group(1) if m else f"Cliente Threads {ACTIVE_REGION.abbreviation}"
 
 
 def _record_search_queries(queries: List[str], stats: CrawlStats) -> None:
     for query in queries:
         stats.queries.append(query)
-        for city in SAO_PAULO_AREA_CITIES:
+        for city in REGION_CITIES:
             if _query_mentions_city(query, city) and city not in stats.searched_cities:
                 stats.searched_cities.append(city)
 
@@ -1484,10 +1475,10 @@ def crawl_threads_saopaulo(
     stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
-    Crawler dla publicznych postów Threads (`threads.com` / `threads.net`) w São Paulo:
+    Crawler dla publicznych postów Threads (`threads.com` / `threads.net`) w aktywnym regionie:
     1. Brave Search API (`BRAVE_SEARCH_API_KEY`)
     2. Serper.dev API (`SERPER_API_KEY`)
-    3. Fallback Gemini Google Search (`GEMINI_API_KEY`) dla zapytań Threads SP.
+    3. Fallback Gemini Google Search (`GEMINI_API_KEY`) dla zapytań Threads regionu.
     """
     inserted_ids: List[str] = []
     stats = stats or CrawlStats()
@@ -1514,7 +1505,7 @@ def crawl_threads_saopaulo(
                 for hit in hits
             ]
             inserted_ids.extend(_ingest_search_items(
-                db, items, f"Threads SP ({backend_label})", stats,
+                db, items, f"Threads {ACTIVE_REGION.abbreviation} ({backend_label})", stats,
                 max_results_per_query, max_age_days, threads_only=True,
                 allow_undated=True,
             ))
@@ -1551,7 +1542,7 @@ def crawl_threads_saopaulo(
             "Location may be in the original text or verified post-specific page context. "
             "For contextual locations include city, location_evidence (exact page excerpt), "
             "and location_evidence_url (the original post URL). Never infer location from the query. Find people looking for "
-            f"frete/mudança, mecânico, veterinário, jardineiro, conserto de celular, OR English-speaking expats in São Paulo asking for service recommendations. "
+            f"frete/mudança, mecânico, veterinário, jardineiro, conserto de celular, OR English-speaking expats in {ACTIVE_REGION.main_city} asking for service recommendations. "
             f"Exclude service ads/self-promotion. Return ONLY a JSON array (up to {max_results_per_query} items) with keys: "
             f'[{{"post_date": "YYYY-MM-DD", "text": "post text", "author_name": "@handle", "author_url": "https://www.threads.com/@...", "language": "pt"}}]. '
             "Return potential requests with null for unverifiable dates or locations; never invent them. "
@@ -1579,7 +1570,7 @@ def crawl_threads_saopaulo(
             continue
 
         inserted_ids.extend(_ingest_search_items(
-            db, items, "Threads SP (Gemini)", stats,
+            db, items, f"Threads {ACTIVE_REGION.abbreviation} (Gemini)", stats,
             max_results_per_query, max_age_days, threads_only=True,
             allow_undated=True,
         ))

@@ -4,7 +4,7 @@ import json
 import math
 from typing import Any, Dict, List
 
-from app.config import SAO_PAULO_AREA_CITIES, settings
+from app.config import ACTIVE_REGION, REGION_CITIES, settings
 from app.database import Database
 
 
@@ -31,7 +31,7 @@ def match_providers_for_lead(
     Moduł 3: MATCHER
     1. service_category MUSI się zgadzać (1:1).
     2. Usługodawca z tego samego miasta albo sąsiedniego miasta z listy
-       SP+50 km, w promieniu max_distance_km (domyślnie 25 km).
+       regionu +50 km, w promieniu max_distance_km (domyślnie 25 km).
     3. Priorytet języka: najpierw usługodawcy znający język klienta (np. en/pl), potem lokalny (pt).
     4. Strategia akwizycji: najpierw nowi usługodawcy (has_serviceapp=0), potem bliżsi geograficznie.
     5. Max 3 usługodawców na 1 lead.
@@ -42,7 +42,7 @@ def match_providers_for_lead(
     # Neighbouring municipalities from the SP+50 km list are eligible too;
     # the haversine radius below is the real geographic gate, so a provider
     # in Osasco can serve a lead in São Paulo (and vice versa).
-    area_cities = {city.casefold() for city in SAO_PAULO_AREA_CITIES}
+    area_cities = {city.casefold() for city in REGION_CITIES}
     area_cities.add(str(lead["city"]).casefold())
     candidates = [
         prov for prov in db.fetch_all(
@@ -52,8 +52,8 @@ def match_providers_for_lead(
         if str(prov.get("city") or "").casefold() in area_cities
     ]
 
-    lead_lat = float(lead.get("lat") or -23.5505)
-    lead_lng = float(lead.get("lng") or -46.6333)
+    lead_lat = float(lead.get("lat") or ACTIVE_REGION.center[0])
+    lead_lng = float(lead.get("lng") or ACTIVE_REGION.center[1])
     lead_lang = (lead.get("language") or "pt").lower()
 
     scored: List[Dict[str, Any]] = []
