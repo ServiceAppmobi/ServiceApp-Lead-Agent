@@ -5,7 +5,7 @@ on:
     # Pilotaż małej skali (São Paulo — wszystkie 12 klastrów usług ServiceApp):
     # 4x dziennie (9:00, 12:00, 15:00, 18:00 BRT = 12:00, 15:00, 18:00, 21:00 UTC)
     # ~2880 wywołań Gemini/mies. (plus Threads); liczba zapytań Google zależy od modelu.
-    - cron: "0 12,15,18,21 * * *"
+    - cron: "0 11-23 * * *"
   workflow_dispatch:
     inputs:
       diagnostic_only:
