@@ -19,7 +19,8 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
     Sprawdza:
     1. Czy lead nie jest spamem i ma intencję zakupową.
     2. Czy kategoria należy do 5 obsługiwanych zawodów.
-    3. Czy lead jest kompletny (has_location=1, confidence > 0.8).
+    3. Czy lead jest kompletny (has_location=1; confidence >= 0.65 przy
+       potwierdzonej lokalizacji w SP+50 km, inaczej >= 0.75).
     4. Czy wartość ma sens ekonomiczny (estimated_value_brl >= MIN_ESTIMATED_VALUE_BRL).
     5. Czy nie jest duplikatem w ostatnich 7 dniach (ten sam author_url + service_category).
     """
@@ -38,7 +39,11 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
     if not lead.get("has_location"):
         return False, "missing_location"
 
-    if float(lead.get("confidence", 0.0)) < 0.75:
+    # A confirmed service-area location is strong evidence on its own, so
+    # located leads pass at 0.65; unlocated ones would need 0.75 (they are
+    # already rejected above, this keeps the threshold explicit).
+    min_confidence = 0.65 if lead.get("has_location") else 0.75
+    if float(lead.get("confidence", 0.0)) < min_confidence:
         return False, f"low_confidence:{lead.get('confidence')}"
 
     if int(lead.get("estimated_value_brl", 0)) < settings.min_estimated_value_brl:
