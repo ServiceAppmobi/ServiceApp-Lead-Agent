@@ -508,7 +508,7 @@ def render_email_step(
     return version, subject, html
 
 
-def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
+def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str, from_address: str = "") -> str:
     """
     Wysyłka przez Twoją własną skrzynkę Outlook / Microsoft 365 SMTP
     (np. smtp.office365.com:587 STARTTLS) — zero zewnętrznych opłat.
@@ -518,7 +518,8 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
 
     msg = MIMEMultipart("related")
     msg["Subject"] = subject
-    msg["From"] = settings.email_from
+    msg["From"] = from_address or settings.email_from
+    msg["Reply-To"] = from_address or settings.email_from
     msg["To"] = to_email
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(html_body, "html", "utf-8"))
@@ -540,20 +541,21 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str) -> str:
     return "outlook_smtp"
 
 
-def _dispatch_email(to_email: str, subject: str, html_body: str) -> str:
+def _dispatch_email(to_email: str, subject: str, html_body: str, from_address: str = "") -> str:
     """Wysyłka przez Twoje istniejące konto Resend lub skrzynkę Outlook SMTP (z inline logo)."""
-    mode, _message_id = _dispatch_email_with_id(to_email, subject, html_body)
+    mode, _message_id = _dispatch_email_with_id(to_email, subject, html_body, from_address=from_address)
     return mode
 
 
 def _dispatch_email_with_id(
-    to_email: str, subject: str, html_body: str
+    to_email: str, subject: str, html_body: str, from_address: str = ""
 ) -> Tuple[str, str]:
     """Jak _dispatch_email, ale zwraca też ID wiadomości u dostawcy
     (Resend), potrzebne do pollingu bounce/complained/suppressed."""
     if settings.email_provider == "resend" and settings.resend_api_key:
         payload: Dict[str, Any] = {
-            "from": settings.email_from,
+            "from": from_address or settings.email_from,
+            "reply_to": from_address or settings.email_from,
             "to": [to_email],
             "subject": subject,
             "html": html_body,
@@ -583,7 +585,7 @@ def _dispatch_email_with_id(
         return "resend", message_id
 
     if settings.smtp_username and settings.smtp_password:
-        return _dispatch_outlook_smtp(to_email, subject, html_body), ""
+        return _dispatch_outlook_smtp(to_email, subject, html_body, from_address=from_address), ""
 
     return "dry_run_no_mail_credentials", ""
 
@@ -635,7 +637,8 @@ def send_lead_email(
     else:
         try:
             delivery_mode, provider_message_id = _dispatch_email_with_id(
-                provider["email"], subject, html_body
+                provider["email"], subject, html_body,
+                from_address=settings.lead_email_from,
             )
         except RuntimeError as exc:
             # Resend odrzucił adres odbiorcy (nieprawidłowy / suppressed):
