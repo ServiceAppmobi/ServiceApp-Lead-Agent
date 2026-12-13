@@ -6,9 +6,10 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import (
+    ACTIVE_REGION,
     PROFESSIONS,
-    SAO_PAULO_AREA_CITIES,
-    SAO_PAULO_NEIGHBORHOODS,
+    REGION_CITIES,
+    REGION_NEIGHBORHOODS,
     find_service_area_city,
     matches_service_keyword,
     settings,
@@ -16,26 +17,27 @@ from app.config import (
 from app.database import Database, utc_now_iso
 from app.models import CleanedLeadSchema
 
-CLEANER_SYSTEM_PROMPT = f"""Você é um agente de IA da ServiceApp que transforma postagens de redes sociais/classificados ("Procuro / Preciso / Alguém indica / Looking for") em pedidos de serviço estruturados em JSON para São Paulo e cidades próximas, Brasil.
+CLEANER_SYSTEM_PROMPT = f"""Você é um agente de IA da ServiceApp que transforma postagens de redes sociais/classificados ("Procuro / Preciso / Alguém indica / Looking for") em pedidos de serviço estruturados em JSON para {ACTIVE_REGION.main_city} e cidades próximas, Brasil.
 
 Regras rigorosas:
 1. Retorne APENAS JSON válido seguindo exatamente o schema.
 2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "limpeza", "pintura_reforma", "automotivo", "mudancas_frete", "tecnologia_eletro", "jardim_pets", "eventos_pessoal", "outro".
 3. Se o post for propaganda de alguém OFERECENDO serviço (ex: "faço serviços", "promoção", "orçamento grátis"), marque is_spam=true e is_buy_intent=false.
-4. Estime estimated_value_brl em Reais (BRL) de forma realista para São Paulo. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
-5. Extraia o bairro de São Paulo em neighborhood se estiver no texto (ex: Pinheiros, Moema, Itaim Bibi, Jardins, Vila Mariana, Vila Madalena, Paulista, Tatuapé, Santana, Mooca, etc.).
-6. Trate abreviações como "SP", "cidade de SP", "Sampa", "Zona Sul/Norte/Leste/Oeste" como city="São Paulo" e has_location=true. Posts de empresas alugando/anunciando equipamentos ou reclamações genéricas (ex: "conta de luz") devem ter is_buy_intent=false.
-7. Se o texto citar um destes municípios, use exatamente o nome correspondente em `city` e marque `has_location=true`: {", ".join(SAO_PAULO_AREA_CITIES)}.
+4. Estime estimated_value_brl em Reais (BRL) de forma realista para {ACTIVE_REGION.main_city}. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
+5. Extraia o bairro de {ACTIVE_REGION.main_city} em neighborhood se estiver no texto (ex: {", ".join(list(REGION_NEIGHBORHOODS)[:10])}, etc.).
+6. Trate abreviações como "{ACTIVE_REGION.abbreviation}", "Zona Sul/Norte/Leste/Oeste" como city="{ACTIVE_REGION.main_city}" e has_location=true. Posts de empresas alugando/anunciando equipamentos ou reclamações genéricas (ex: "conta de luz") devem ter is_buy_intent=false.
+7. Se o texto citar um destes municípios, use exatamente o nome correspondente em `city` e marque `has_location=true`: {", ".join(REGION_CITIES)}.
 """
 
 
-def _resolve_coordinates(neighborhood: str, city: str = "São Paulo") -> Tuple[float, float]:
-    if city == "São Paulo" and neighborhood:
+def _resolve_coordinates(neighborhood: str, city: str = "") -> Tuple[float, float]:
+    city = city or ACTIVE_REGION.main_city
+    if city == ACTIVE_REGION.main_city and neighborhood:
         low = neighborhood.lower()
-        for name, coords in SAO_PAULO_NEIGHBORHOODS.items():
+        for name, coords in REGION_NEIGHBORHOODS.items():
             if name.lower() in low or low in name.lower():
                 return coords
-    return SAO_PAULO_AREA_CITIES.get(city, SAO_PAULO_NEIGHBORHOODS["Centro"])
+    return REGION_CITIES.get(city, REGION_NEIGHBORHOODS["Centro"])
 
 
 def _clean_with_gemini(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Optional[str]]:
@@ -151,32 +153,22 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
             category = slug
 
     # 3. Wykrycie dzielnicy (bairro) i miasta
-    has_explicit_sp = any(
-        t in low
-        for t in (
-            "são paulo",
-            "sao paulo",
-            "sampa",
-            "zona sul",
-            "zona oeste",
-            "zona leste",
-            "zona norte",
-            "abc paulista",
-        )
-    ) or bool(re.search(r"\bsp\b", low))
+    has_explicit_region = any(
+        t in low for t in ACTIVE_REGION.geo_terms
+    ) or bool(re.search(rf"\b{ACTIVE_REGION.abbreviation.lower()}\b", low))
 
     neighborhood = ""
     service_area_city = find_service_area_city(raw_text)
-    if service_area_city in ("", "São Paulo"):
-        for name in SAO_PAULO_NEIGHBORHOODS:
-            if name.lower() == "centro" and not has_explicit_sp:
+    if service_area_city in ("", ACTIVE_REGION.main_city):
+        for name in REGION_NEIGHBORHOODS:
+            if name.lower() == "centro" and not has_explicit_region:
                 continue
             if name.lower() in low:
                 neighborhood = name
                 break
 
-    has_sp = bool(service_area_city) or has_explicit_sp or bool(neighborhood)
-    city = service_area_city or ("São Paulo" if has_sp else "")
+    has_location = bool(service_area_city) or has_explicit_region or bool(neighborhood)
+    city = service_area_city or (ACTIVE_REGION.main_city if has_location else "")
 
     # 4. Wykrycie pilności
     if any(w in low for w in ("urgente", "urgently", "hoje", "24h", "agora", "pilnie")):
@@ -220,7 +212,7 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
     )
     is_chatter = any(m in low for m in non_request_markers)
     is_buy_intent = (not is_spam) and (not is_chatter) and (category != "outro")
-    confidence = 0.93 if (is_buy_intent and has_sp) else (0.20 if is_spam else 0.55)
+    confidence = 0.93 if (is_buy_intent and has_location) else (0.20 if is_spam else 0.55)
 
     return CleanedLeadSchema(
         service_category=category,  # type: ignore[arg-type]
@@ -230,7 +222,7 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
         country=settings.default_country,
         urgency=urgency,  # type: ignore[arg-type]
         language=language,
-        has_location=has_sp,
+        has_location=has_location,
         has_contact=bool(re.search(r"\b\d{4,5}[-\s]?\d{4}\b", raw_text)),
         is_spam=is_spam,
         is_buy_intent=is_buy_intent,

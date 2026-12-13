@@ -20,7 +20,7 @@ def verify_lead(db: Database, lead: Dict[str, Any]) -> Tuple[bool, str]:
     1. Czy lead nie jest spamem i ma intencję zakupową.
     2. Czy kategoria należy do 5 obsługiwanych zawodów.
     3. Czy lead jest kompletny (has_location=1; confidence >= 0.65 przy
-       potwierdzonej lokalizacji w SP+50 km, inaczej >= 0.75).
+       potwierdzonej lokalizacji w regionie +50 km, inaczej >= 0.75).
     4. Czy wartość ma sens ekonomiczny (estimated_value_brl >= MIN_ESTIMATED_VALUE_BRL).
     5. Czy nie jest duplikatem w ostatnich 7 dniach (ten sam author_url + service_category).
     """
@@ -78,7 +78,7 @@ def verify_provider_can_receive(db: Database, provider: Dict[str, Any]) -> Tuple
     1. Czy usługodawca nie wypisał się (LGPD / RODO).
     2. Czy nie dostał już dzisiaj maila (max 1 mail/dzień na usługodawcę).
     3. Czy nie przekroczono dziennego limitu domeny (MAX_DAILY_EMAILS).
-    4. Czy jesteśmy w oknie 8:00 - 20:00 czasu São Paulo (jeśli ENFORCE_SEND_HOURS=true).
+    4. Czy jesteśmy w oknie 8:00 - 20:00 czasu lokalnego (BRT) (jeśli ENFORCE_SEND_HOURS=true).
     """
     email = provider["email"].lower().strip()
 
@@ -108,6 +108,6 @@ def verify_provider_can_receive(db: Database, provider: Dict[str, Any]) -> Tuple
     if settings.enforce_send_hours:
         hour = _current_sao_paulo_hour()
         if not (8 <= hour < 20):
-            return False, f"outside_local_send_window_sp:{hour}h"
+            return False, f"outside_local_send_window:{hour}h"
 
     return True, "ok"

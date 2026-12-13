@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 from typing import Any, Dict, List
 
-from app.config import settings
+from app.config import ACTIVE_REGION, settings
 from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
@@ -61,7 +61,7 @@ def run_full_cycle(
         "skipped_providers": [],
     }
 
-    if ensure_seed_providers and settings.dry_run:
+    if ensure_seed_providers and settings.dry_run and ACTIVE_REGION.key == "sao_paulo":
         existing_provs = db.fetch_one("SELECT COUNT(*) as cnt FROM providers")
         if not existing_provs or existing_provs["cnt"] == 0:
             summary["providers_seeded"] = seed_sao_paulo_providers(db)
@@ -70,7 +70,7 @@ def run_full_cycle(
     crawled_ids: List[str] = []
     source_stats: Dict[str, CrawlStats] = {}
     raw_sources: Dict[str, str] = {}
-    if load_demo:
+    if load_demo and ACTIVE_REGION.key == "sao_paulo":
         found = crawl_demo_sao_paulo_batch(db)
         crawled_ids.extend(found)
         summary["crawl_sources"]["Demo"] = len(found)

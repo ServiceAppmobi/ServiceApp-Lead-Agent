@@ -11,9 +11,10 @@ from urllib.parse import unquote, urljoin
 import httpx
 
 from app.config import (
+    ACTIVE_REGION,
     PROFESSIONS,
-    SAO_PAULO_AREA_CITIES,
-    SAO_PAULO_NEIGHBORHOODS,
+    REGION_CITIES,
+    REGION_NEIGHBORHOODS,
     find_service_area_city,
     settings,
 )
@@ -21,7 +22,7 @@ from app.database import Database
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 # Personal mailboxes (gmail.com, hotmail.com, outlook.com, yahoo.com, ...)
-# are deliberately NOT ignored: most small providers in SP use them.
+# are deliberately NOT ignored: most small providers use them.
 IGNORED_EMAIL_DOMAINS = (
     "example.com",
     "sentry.io",
@@ -111,11 +112,11 @@ def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
 def discover_providers_free_web(
     db: Database,
     profession_slug: str,
-    neighborhood: str = "Pinheiros",
+    neighborhood: str = "",
     max_results: int = 8,
 ) -> Dict[str, Any]:
     """
-    100% darmowe wyszukiwanie nowych usługodawców w São Paulo (bez Google Places API, bez Apify):
+    100% darmowe wyszukiwanie nowych usługodawców w aktywnym regionie (bez Google Places API, bez Apify):
     1. Szuka publicznych stron firm w danej dzielnicy SP.
     2. Odwiedza stronę firmy i pobiera publiczny e-mail (mailto: / tekst).
     3. Zapisuje do `providers` z has_serviceapp=0 (gotowe do akwizycji).
@@ -124,10 +125,11 @@ def discover_providers_free_web(
         raise ValueError(f"Unsupported profession: {profession_slug}")
 
     prof = PROFESSIONS[profession_slug]
-    query = f'"{prof.label_pt}" "{neighborhood}" "São Paulo" contato'
+    neighborhood = neighborhood or next(iter(REGION_NEIGHBORHOODS))
+    query = f'"{prof.label_pt}" "{neighborhood}" "{ACTIVE_REGION.main_city}" contato'
     hits = _ddg_html_search(query, max_results=max_results)
 
-    lat, lng = SAO_PAULO_NEIGHBORHOODS.get(neighborhood, SAO_PAULO_NEIGHBORHOODS["Centro"])
+    lat, lng = REGION_NEIGHBORHOODS.get(neighborhood, REGION_NEIGHBORHOODS["Centro"])
     saved: List[Dict[str, Any]] = []
     skipped_no_email = 0
 
@@ -144,7 +146,7 @@ def discover_providers_free_web(
             "email": email,
             "phone": "",
             "service_category": profession_slug,
-            "city": "São Paulo",
+            "city": ACTIVE_REGION.main_city,
             "neighborhood": neighborhood,
             "lat": lat,
             "lng": lng,
@@ -168,23 +170,23 @@ def discover_providers_free_web(
 def discover_providers_gemini_saopaulo(
     db: Database,
     profession_slug: str,
-    neighborhood: str = "São Paulo",
+    neighborhood: str = "",
     max_results: int = 5,
-    city: str = "São Paulo",
+    city: str = "",
 ) -> List[Dict[str, Any]]:
     """
     KROK 2 ze specyfikacji: automatycznie wyszukuje NOWYCH, prawdziwych usługodawców
-    w danej dzielnicy São Paulo przez Gemini Google Search + wyciąga ich publiczny e-mail
+    w danej dzielnicy aktywnego regionu przez Gemini Google Search + wyciąga ich publiczny e-mail
     (ze strony www / Google Business / katalogów) i zapisuje do `providers` z has_serviceapp=0.
     """
     if profession_slug not in PROFESSIONS or not settings.gemini_api_key:
         return []
 
     prof = PROFESSIONS[profession_slug]
-    area_city = find_service_area_city(city) or city.strip()
-    if area_city not in SAO_PAULO_AREA_CITIES:
+    area_city = find_service_area_city(city) or city.strip() or ACTIVE_REGION.main_city
+    if area_city not in REGION_CITIES:
         raise ValueError(f"Unsupported service-area city: {city}")
-    bairro = neighborhood.strip() if neighborhood and neighborhood.lower() != "são paulo" else ""
+    bairro = neighborhood.strip() if neighborhood and neighborhood.lower() != ACTIVE_REGION.main_city.lower() else ""
     search_location = f"{bairro}, {area_city}" if bairro else area_city
     prompt = (
         f"Use Google Search to find up to {max_results} REAL local businesses or independent service providers "
@@ -194,7 +196,7 @@ def discover_providers_gemini_saopaulo(
         "small providers usually use them. "
         f"Do NOT invent fake emails — only include an email if it is publicly listed, or leave email empty and include their real website URL. "
         f"Return ONLY a JSON array: "
-        f'[{{"name": "business name", "email": "public email or empty string", "website": "https://...", "phone": "+55 11 ...", "neighborhood": "bairro in SP"}}].'
+        f'[{{"name": "business name", "email": "public email or empty string", "website": "https://...", "phone": "+55 {ACTIVE_REGION.phone_area_code} ...", "neighborhood": "bairro in {ACTIVE_REGION.abbreviation}"}}].'
     )
 
     try:
@@ -248,16 +250,16 @@ def discover_providers_gemini_saopaulo(
             continue
 
         item_bairro = str(item.get("neighborhood") or bairro or "Centro").strip()
-        if area_city == "São Paulo":
-            lat, lng = SAO_PAULO_NEIGHBORHOODS.get(
+        if area_city == ACTIVE_REGION.main_city:
+            lat, lng = REGION_NEIGHBORHOODS.get(
                 item_bairro,
-                SAO_PAULO_NEIGHBORHOODS["Centro"],
+                REGION_NEIGHBORHOODS["Centro"],
             )
         else:
-            lat, lng = SAO_PAULO_AREA_CITIES[area_city]
-        pid_hash = hashlib.sha256(f"gemini_sp|{email}".encode("utf-8")).hexdigest()[:10]
+            lat, lng = REGION_CITIES[area_city]
+        pid_hash = hashlib.sha256(f"gemini_{ACTIVE_REGION.key}|{email}".encode("utf-8")).hexdigest()[:10]
         record = {
-            "provider_id": f"prov_sp_{pid_hash}",
+            "provider_id": f"prov_{ACTIVE_REGION.abbreviation.lower()}_{pid_hash}",
             "name": name[:80] or f"{prof.label_pt} {item_bairro}",
             "email": email,
             "phone": str(item.get("phone") or "")[:30],
@@ -394,15 +396,15 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
 
 
 def _neighbouring_cities(lead: Dict[str, Any], limit: int = 2) -> List[str]:
-    lat = float(lead.get("lat") or SAO_PAULO_AREA_CITIES["São Paulo"][0])
-    lng = float(lead.get("lng") or SAO_PAULO_AREA_CITIES["São Paulo"][1])
+    lat = float(lead.get("lat") or ACTIVE_REGION.center[0])
+    lng = float(lead.get("lng") or ACTIVE_REGION.center[1])
 
     def distance(coords: Any) -> float:
         return math.hypot(lat - coords[0], lng - coords[1])
 
     return [
         city for city, _ in sorted(
-            SAO_PAULO_AREA_CITIES.items(), key=lambda item: distance(item[1]),
+            REGION_CITIES.items(), key=lambda item: distance(item[1]),
         )
         if city != lead.get("city")
     ][:limit]
@@ -412,7 +414,7 @@ def _provider_search_queries(lead: Dict[str, Any]) -> List[str]:
     prof = PROFESSIONS[lead["service_category"]]
     label = prof.label_pt.split("/")[0].strip().lower()
     keyword = prof.keywords_pt[0] if prof.keywords_pt else label
-    city = str(lead.get("city") or "São Paulo")
+    city = str(lead.get("city") or ACTIVE_REGION.main_city)
     neighborhood = str(lead.get("neighborhood") or "").strip()
     place = f"{neighborhood} {city}".strip()
     catalogs = " OR ".join(f"site:{site}" for site in _PROVIDER_CATALOG_SITES)
@@ -461,14 +463,14 @@ def discover_providers_for_lead(
         settings.provider_search_max_queries_per_lead if max_queries is None else max_queries
     ))
     wanted = max(1, int(settings.max_providers_per_lead if target is None else target))
-    city = find_service_area_city(str(lead.get("city") or "")) or "São Paulo"
+    city = find_service_area_city(str(lead.get("city") or "")) or ACTIVE_REGION.main_city
     neighborhood = str(lead.get("neighborhood") or "").strip()
     if lead.get("lat") and lead.get("lng"):
         lat, lng = float(lead["lat"]), float(lead["lng"])
-    elif city == "São Paulo" and neighborhood in SAO_PAULO_NEIGHBORHOODS:
-        lat, lng = SAO_PAULO_NEIGHBORHOODS[neighborhood]
+    elif city == ACTIVE_REGION.main_city and neighborhood in REGION_NEIGHBORHOODS:
+        lat, lng = REGION_NEIGHBORHOODS[neighborhood]
     else:
-        lat, lng = SAO_PAULO_AREA_CITIES[city]
+        lat, lng = REGION_CITIES[city]
 
     seen_emails: set[str] = set()
 

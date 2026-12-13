@@ -6,9 +6,10 @@ from typing import Any, Dict, List
 import httpx
 
 from app.config import (
+    ACTIVE_REGION,
     PROFESSIONS,
-    SAO_PAULO_AREA_CITIES,
-    SAO_PAULO_NEIGHBORHOODS,
+    REGION_CITIES,
+    REGION_NEIGHBORHOODS,
     find_service_area_city,
     settings,
 )
@@ -62,16 +63,16 @@ def normalize_aws_provider(item: Dict[str, Any]) -> Dict[str, Any]:
         item, "neighborhood", "Neighborhood", "bairro", "Bairro", "address1_line2", "Address1_Line2", default="Centro"
     )
     city_raw = _first_str(
-        item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City", default="São Paulo"
+        item, "city", "City", "cidade", "Cidade", "address1_city", "Address1_City", default=ACTIVE_REGION.main_city
     )
     city = find_service_area_city(city_raw) or city_raw
-    if city == "São Paulo":
-        default_lat, default_lng = SAO_PAULO_NEIGHBORHOODS.get(
-            neighborhood, SAO_PAULO_NEIGHBORHOODS["Centro"]
+    if city == ACTIVE_REGION.main_city:
+        default_lat, default_lng = REGION_NEIGHBORHOODS.get(
+            neighborhood, REGION_NEIGHBORHOODS["Centro"]
         )
     else:
-        default_lat, default_lng = SAO_PAULO_AREA_CITIES.get(
-            city, SAO_PAULO_NEIGHBORHOODS["Centro"]
+        default_lat, default_lng = REGION_CITIES.get(
+            city, REGION_NEIGHBORHOODS["Centro"]
         )
     pid = _first_str(
         item, "provider_id", "id", "Id", "contactid", "accountid",
@@ -89,7 +90,7 @@ def normalize_aws_provider(item: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         "provider_id": pid,
-        "name": _first_str(item, "name", "Name", "fullname", "FullName", "company_name", default="Profissional SP"),
+        "name": _first_str(item, "name", "Name", "fullname", "FullName", "company_name", default=f"Profissional {ACTIVE_REGION.abbreviation}"),
         "email": email,
         "phone": _first_str(item, "phone", "Phone", "telephone1", "Telephone1", "mobilephone", "MobilePhone"),
         "service_category": _normalize_category(raw_cat),
@@ -120,14 +121,20 @@ def sync_providers_from_aws_webservice(db: Database) -> Dict[str, Any]:
     items = _extract_items(resp.json())
 
     synced = 0
+    skipped_out_of_region = 0
     for item in items:
         normalized = normalize_aws_provider(item)
         if not normalized["email"]:
             continue
+        if normalized["city"] not in REGION_CITIES:
+            # Each regional agent keeps only its own service area, so the
+            # Rio run does not import São Paulo providers (and vice versa).
+            skipped_out_of_region += 1
+            continue
         db.upsert_provider(normalized)
         synced += 1
 
-    return {"status": "ok", "synced": synced, "total_received": len(items)}
+    return {"status": "ok", "synced": synced, "total_received": len(items), "skipped_out_of_region": skipped_out_of_region, "region": ACTIVE_REGION.key}
 
 
 def push_event_to_aws_webservice(event_type: str, data: Dict[str, Any]) -> Dict[str, Any]:

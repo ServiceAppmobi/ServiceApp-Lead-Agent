@@ -27,6 +27,16 @@ Opcjonalny crawler publicznego indeksu WWW (`--public-web-search`) obsługuje Se
 
 Wyszukiwanie obejmuje 43 miasta, których siedziby gmin leżą w promieniu 50 km w linii prostej od centrum São Paulo: São Paulo, São Caetano do Sul, Taboão da Serra, Diadema, Guarulhos, Osasco, Santo André, São Bernardo do Campo, Carapicuíba, Mauá, Caieiras, Embu das Artes, Barueri, Mairiporã, Ferraz de Vasconcelos, Franco da Rocha, Jandira, Ribeirão Pires, Poá, Itapecerica da Serra, Cotia, Itaquaquecetuba, Itapevi, Santana de Parnaíba, Francisco Morato, Rio Grande da Serra, Suzano, Cajamar, Embu-Guaçu, Arujá, Vargem Grande Paulista, Pirapora do Bom Jesus, Campo Limpo Paulista, Várzea Paulista, Cubatão, Araçariguama, Mogi das Cruzes, São Lourenço da Serra, Nazaré Paulista, Jundiaí, Atibaia, Bom Jesus dos Perdões i Santa Isabel. Współrzędne siedzib gmin pochodzą z [publicznego zbioru danych gmin Brazylii](https://github.com/PNLBrasil/Municipios-Brasileiros).
 
+## Drugi region: Rio de Janeiro + 50 km
+
+Ten sam agent działa też dla metropolii Rio de Janeiro (Rio de Janeiro, Niterói, São Gonçalo, Duque de Caxias, Nova Iguaçu, Belford Roxo, São João de Meriti, Nilópolis, Mesquita, Queimados, Japeri, Itaboraí, Maricá, Magé, Guapimirim, Itaguaí, Seropédica, Paracambi, Tanguá, Cachoeiras de Macacu, Rio Bonito) z dzielnicami Rio i współrzędnymi do dopasowania w promieniu 25 km.
+
+- Przebieg harmonogramowy (9/12/15/18 BRT) uruchamia São Paulo, a potem automatycznie Rio jako drugi region z tymi samymi źródłami, filtrami, on-demand wyszukiwaniem usługodawców, ceną leada R$30 i przyciskami płatności/pobrania aplikacji. Raport o 18:00 BRT wysyłany jest osobno: „Daily Report — ServiceApp Lead Agent (Rio de Janeiro + 50 km)”.
+- Rio ma osobną bazę `serviceapp_leads_rio.db` (cache workflow; dodatkowo kopia bazy Rio jest zapisywana w głównej bazie, więc stan przetrwa nawet bez zmiany cache).
+- Ręcznie: `python run_agent.py --region rio_de_janeiro --gemini-search --google-news-rss --bluesky --reddit --threads --followups` albo `LEAD_AGENT_REGION=rio_de_janeiro`.
+- Wyłączenie drugiego regionu: `LEAD_AGENT_REGIONS=sao_paulo`.
+- `DRY_RUN` bez zmian: domyślnie `true` = tryb testowy bez prawdziwych e-maili; prawdziwa wysyłka wymaga sekretu `DRY_RUN=false`.
+
 ## Szybki start (tryb bezpieczny `DRY_RUN=true`)
 
 ```bash

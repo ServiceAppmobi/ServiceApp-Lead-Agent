@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from app.config import PROFESSIONS, settings
+from app.config import ACTIVE_REGION, PROFESSIONS, settings
 from app.database import Database
 from app.modules.sender import _brand_logo_html, _dispatch_email
 
@@ -147,7 +147,7 @@ def render_markdown_report(db: Database) -> str:
     l = m["leads"]
 
     lines = [
-        f"## 📊 ServiceApp Lead Agent Report — São Paulo + 50 km ({m['mode']})",
+        f"## 📊 ServiceApp Lead Agent Report — {ACTIVE_REGION.label} ({m['mode']})",
         f"_Generated: {m['generated_at_utc']}_",
         "",
         "### Overview",
@@ -164,7 +164,7 @@ def render_markdown_report(db: Database) -> str:
         f"| Estimated lead revenue | — | **R$ {m['revenue_brl']:.2f}** |",
         f"| Unsubscribes (LGPD) | — | {e['unsubscribed']} |",
         "",
-        "### Results by Service Category (São Paulo + 50 km)",
+        f"### Results by Service Category ({ACTIVE_REGION.label})",
         "| Category | Leads | Offers Sent | Paid (Unlocked) |",
         "|---|---:|---:|---:|",
     ]
@@ -280,7 +280,7 @@ def send_daily_email_report(
                 f'</tr>'
             )
         leads_list_html = f"""
-        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Latest Leads Found in São Paulo</h3>
+        <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Latest Leads Found in {ACTIVE_REGION.main_city}</h3>
         <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
           {rows_html}
         </table>"""
@@ -334,7 +334,7 @@ def send_daily_email_report(
             )
 
     subject = (
-        f"[SP Daily Report] Leads 24h: {m['last_24h']['leads']['approved']} "
+        f"[{ACTIVE_REGION.abbreviation} Daily Report] Leads 24h: {m['last_24h']['leads']['approved']} "
         f"(total {l['approved']}) | Offers Sent 24h: {m['last_24h']['emails']['total_sent']} "
         f"(total {e['total_sent']}) | Paid: {l['sold']}"
     )
@@ -343,7 +343,7 @@ def send_daily_email_report(
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5FA;padding:20px;color:#0F1B2D;">
   <div style="max-width:600px;margin:0 auto;background:#ffffff;border-radius:16px;padding:24px;border:1px solid #DCE8F7;">
     <div style="margin-bottom:14px;">{_brand_logo_html(size=18)}</div>
-    <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent (São Paulo + 50 km)</h2>
+    <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent ({ACTIVE_REGION.label})</h2>
     <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Mode: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found — last 24h (total)</td><td align="right"><strong>{m['last_24h']['raw_posts']}</strong> ({m['raw_total']})</td></tr>

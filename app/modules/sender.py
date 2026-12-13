@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-from app.config import PROFESSIONS, settings
+from app.config import ACTIVE_REGION, PROFESSIONS, settings
 from app.database import Database, utc_now_iso
 from app.modules.payments import create_stripe_checkout_session, format_currency_amount
 
@@ -68,7 +68,7 @@ def _choose_ab_version(lead_id: str, provider_id: str) -> str:
 
 def _location_label(lead: Dict[str, Any]) -> str:
     bairro = (lead.get("neighborhood") or "").strip()
-    city = (lead.get("city") or "São Paulo").strip()
+    city = (lead.get("city") or ACTIVE_REGION.main_city).strip()
     return f"{bairro}, {city}" if bairro else city
 
 
@@ -147,7 +147,7 @@ def render_email_step(
     track_links: bool = True,
 ) -> Tuple[str, str, str]:
     """
-    Zwraca (subject_version, subject, html_body) w języku portugalskim (PT-BR) dla São Paulo,
+    Zwraca (subject_version, subject, html_body) w języku portugalskim (PT-BR) dla aktywnego regionu,
     w nowoczesnej szacie graficznej ServiceApp (zgodnej z przesłanym szablonem).
     """
     first_name = provider["name"].split()[0]
@@ -456,7 +456,7 @@ def render_email_step(
 
     else:
         version = "SEQ3"
-        subject = f"{weekly_count} novos pedidos em São Paulo esta semana para {prof}"
+        subject = f"{weekly_count} novos pedidos em {ACTIVE_REGION.main_city} esta semana para {prof}"
         body_rows = f"""
       <tr>
         <td style="padding:0 20px;">
@@ -465,7 +465,7 @@ def render_email_step(
             <tr>
               <td style="padding:24px 22px;color:#ffffff;">
                 <div style="display:inline-block;background:rgba(255,255,255,0.2);border-radius:999px;padding:6px 12px;font-size:11px;font-weight:900;letter-spacing:0.08em;color:#ffffff;">
-                  &#128293; RESUMO DA SEMANA &bull; SÃO PAULO
+                  &#128293; RESUMO DA SEMANA &bull; {ACTIVE_REGION.main_city.upper()}
                 </div>
                 <h1 style="margin:14px 0 0;font-size:24px;font-weight:900;line-height:1.15;color:#ffffff;">
                   {weekly_count} novos pedidos para {prof} esta semana
@@ -479,7 +479,7 @@ def render_email_step(
         <td style="padding:18px 20px 0;font-size:15px;line-height:1.6;color:{BRAND_INK};">
           <p style="margin:0 0 12px;">Olá <strong>{first_name}</strong>,</p>
           <p style="margin:0 0 16px;">
-            Não enviamos mais cada pedido individual por e-mail &mdash; todos os clientes de <strong>{prof}</strong> em São Paulo aparecem em tempo real no aplicativo <strong>ServiceApp</strong> (e você começa com <strong>3 leads grátis</strong>).
+            Não enviamos mais cada pedido individual por e-mail &mdash; todos os clientes de <strong>{prof}</strong> em {ACTIVE_REGION.main_city} aparecem em tempo real no aplicativo <strong>ServiceApp</strong> (e você começa com <strong>3 leads grátis</strong>).
           </p>
           <a href="{download_url}"
             style="display:block;background:{BRAND_BLUE};color:#ffffff;text-decoration:none;text-align:center;font-size:15px;font-weight:900;padding:15px 20px;border-radius:16px;">
