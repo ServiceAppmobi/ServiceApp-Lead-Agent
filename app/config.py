@@ -377,6 +377,10 @@ INTENT_KEYWORDS: Dict[str, List[str]] = {
         "indicacao",
         "procuro urgente",
         "quem recomenda",
+        "quem indica",
+        "urgente",
+        "hoje",
+        "agora",
         "busco",
     ],
     "es": ["busco", "necesito", "alguien recomienda", "busco urgente"],
@@ -408,7 +412,7 @@ class Settings:
     min_estimated_value_brl: int = int(os.getenv("MIN_ESTIMATED_VALUE_BRL", "120"))
     max_daily_emails: int = int(os.getenv("MAX_DAILY_EMAILS", "100"))
     max_providers_per_lead: int = int(os.getenv("MAX_PROVIDERS_PER_LEAD", "3"))
-    max_distance_km: float = float(os.getenv("MAX_DISTANCE_KM", "15.0"))
+    max_distance_km: float = float(os.getenv("MAX_DISTANCE_KM", "25.0"))
     enforce_send_hours: bool = _env_bool("ENFORCE_SEND_HOURS", False)
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
