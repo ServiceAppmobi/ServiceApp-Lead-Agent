@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import html as html_lib
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from app.config import PROFESSIONS, settings
@@ -94,6 +94,37 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
 
     revenue_brl = round(int(leads_stats["sold"]) * float(settings.lead_price_brl), 2)
 
+    # Last-24h numbers next to the historical totals, so a daily report shows
+    # what actually happened today instead of only cumulative counts.
+    cutoff_24h = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    last_24h = {
+        "raw_posts": db.fetch_one(
+            "SELECT COUNT(*) as c FROM raw_posts WHERE found_at >= ?", (cutoff_24h,)
+        )["c"],
+        "leads": db.fetch_one(
+            """
+            SELECT
+                COUNT(*) as total,
+                COALESCE(SUM(CASE WHEN status IN ('ready_to_send', 'sent', 'sold') THEN 1 ELSE 0 END), 0) as approved,
+                COALESCE(SUM(CASE WHEN status = 'rejected' THEN 1 ELSE 0 END), 0) as rejected
+            FROM leads WHERE created_at >= ?
+            """,
+            (cutoff_24h,),
+        ),
+        "emails": db.fetch_one(
+            """
+            SELECT
+                COUNT(*) as total_sent,
+                COALESCE(SUM(CASE WHEN sequence_step = 1 THEN 1 ELSE 0 END), 0) as step1,
+                COALESCE(SUM(opened), 0) as opened,
+                COALESCE(SUM(clicked_buy), 0) as clicked_buy,
+                COALESCE(SUM(clicked_download), 0) as clicked_download
+            FROM sent_emails WHERE sent_at >= ?
+            """,
+            (cutoff_24h,),
+        ),
+    }
+
     return {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "mode": "DRY_RUN" if settings.dry_run else "PRODUCTION",
@@ -106,6 +137,7 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
         "by_city": by_city,
         "ab_test": ab_rows,
         "sold_leads": sold_leads,
+        "last_24h": last_24h,
     }
 
 
@@ -119,18 +151,18 @@ def render_markdown_report(db: Database) -> str:
         f"_Generated: {m['generated_at_utc']}_",
         "",
         "### Overview",
-        "| Metric | Value |",
-        "|---|---:|",
-        f"| Raw posts scanned (`raw_posts`) | **{m['raw_total']}** |",
-        f"| Approved leads (12 Brazil clusters, 50 km area) | **{l['approved']}** (rejected: {l['rejected']}) |",
-        f"| Providers in database | **{m['providers_total']}** |",
-        f"| **Offers sent (total emails)** | **{e['total_sent']}** (Email 1: {e['step1']}, Email 2: {e['step2']}, Email 3: {e['step3']}) |",
-        f"| Email opens | **{e['opened']}** |",
-        f"| **BUY (Stripe)** clicks | **{e['clicked_buy']}** |",
-        f"| **DOWNLOAD SERVICEAPP** clicks | **{e['clicked_download']}** |",
-        f"| **Paid leads (unlocked client contact)** | **{l['sold']}** |",
-        f"| Estimated lead revenue | **R$ {m['revenue_brl']:.2f}** |",
-        f"| Unsubscribes (LGPD) | {e['unsubscribed']} |",
+        "| Metric | Last 24h | All time |",
+        "|---|---:|---:|",
+        f"| Raw posts scanned (`raw_posts`) | **{m['last_24h']['raw_posts']}** | **{m['raw_total']}** |",
+        f"| Approved leads (12 Brazil clusters, 50 km area) | **{m['last_24h']['leads']['approved']}** (rejected: {m['last_24h']['leads']['rejected']}) | **{l['approved']}** (rejected: {l['rejected']}) |",
+        f"| Providers in database | — | **{m['providers_total']}** |",
+        f"| **Offers sent (total emails)** | **{m['last_24h']['emails']['total_sent']}** (Email 1: {m['last_24h']['emails']['step1']}) | **{e['total_sent']}** (Email 1: {e['step1']}, Email 2: {e['step2']}, Email 3: {e['step3']}) |",
+        f"| Email opens | **{m['last_24h']['emails']['opened']}** | **{e['opened']}** |",
+        f"| **BUY (Stripe)** clicks | **{m['last_24h']['emails']['clicked_buy']}** | **{e['clicked_buy']}** |",
+        f"| **DOWNLOAD SERVICEAPP** clicks | **{m['last_24h']['emails']['clicked_download']}** | **{e['clicked_download']}** |",
+        f"| **Paid leads (unlocked client contact)** | — | **{l['sold']}** |",
+        f"| Estimated lead revenue | — | **R$ {m['revenue_brl']:.2f}** |",
+        f"| Unsubscribes (LGPD) | — | {e['unsubscribed']} |",
         "",
         "### Results by Service Category (São Paulo + 50 km)",
         "| Category | Leads | Offers Sent | Paid (Unlocked) |",
@@ -302,8 +334,9 @@ def send_daily_email_report(
             )
 
     subject = (
-        f"[SP Daily Report] Leads: {l['approved']} | Offers Sent: {e['total_sent']} | "
-        f"Paid: {l['sold']}"
+        f"[SP Daily Report] Leads 24h: {m['last_24h']['leads']['approved']} "
+        f"(total {l['approved']}) | Offers Sent 24h: {m['last_24h']['emails']['total_sent']} "
+        f"(total {e['total_sent']}) | Paid: {l['sold']}"
     )
     html = f"""<!DOCTYPE html>
 <html lang="en">
@@ -313,13 +346,13 @@ def send_daily_email_report(
     <h2 style="margin:0 0 6px;color:#1E7AFF;">Daily Report — ServiceApp Lead Agent (São Paulo + 50 km)</h2>
     <p style="margin:0 0 18px;font-size:13px;color:#6B7A90;">Mode: <strong>{m['mode']}</strong> &bull; {m['generated_at_utc']}</p>
     <table width="100%" cellpadding="10" cellspacing="0" style="border-collapse:collapse;font-size:14px;">
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found (Total)</td><td align="right"><strong>{m['raw_total']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Approved Leads (rejected: {l['rejected']})</td><td align="right"><strong>{l['approved']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Raw Posts Found — last 24h (total)</td><td align="right"><strong>{m['last_24h']['raw_posts']}</strong> ({m['raw_total']})</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Approved Leads — last 24h (rejected 24h: {m['last_24h']['leads']['rejected']})</td><td align="right"><strong>{m['last_24h']['leads']['approved']}</strong> (total {l['approved']}, rejected {l['rejected']})</td></tr>
       <tr style="border-bottom:1px solid #EDF2F8;"><td>Providers in database</td><td align="right"><strong>{m['providers_total']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Offers Sent (Total Emails)</td><td align="right"><strong>{e['total_sent']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>Email Opens</td><td align="right"><strong>{e['opened']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>BUY (Stripe) Clicks</td><td align="right"><strong>{e['clicked_buy']}</strong></td></tr>
-      <tr style="border-bottom:1px solid #EDF2F8;"><td>DOWNLOAD SERVICEAPP Clicks</td><td align="right"><strong>{e['clicked_download']}</strong></td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Offers Sent — last 24h (total)</td><td align="right"><strong>{m['last_24h']['emails']['total_sent']}</strong> ({e['total_sent']})</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>Email Opens — last 24h (total)</td><td align="right"><strong>{m['last_24h']['emails']['opened']}</strong> ({e['opened']})</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>BUY (Stripe) Clicks — last 24h (total)</td><td align="right"><strong>{m['last_24h']['emails']['clicked_buy']}</strong> ({e['clicked_buy']})</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td>DOWNLOAD SERVICEAPP Clicks — last 24h (total)</td><td align="right"><strong>{m['last_24h']['emails']['clicked_download']}</strong> ({e['clicked_download']})</td></tr>
       <tr style="background:#EAF3FF;"><td><strong>Paid Leads (Unlocked Client Contact)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
     </table>
     {leads_list_html}
