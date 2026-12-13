@@ -58,6 +58,50 @@ Otwórz w przeglądarce `http://127.0.0.1:8000` (konsola testowa operatora) i kl
 4. Podłącz zewnętrzny crawler (np. Apify / Make / n8n) do webhooka `POST /api/ingest`.
 
 
+## Weryfikacja adresów e-mail przed wysyłką (ochrona domeny)
+
+Każda oferta (Mail 1/2/3, także do usługodawców znalezionych on-demand
+w internecie) przechodzi przed wysyłką weryfikację
+(`app/modules/email_verification.py`):
+
+1. **Suppression list** w SQLite (`email_suppressions`, wspólna dla
+   São Paulo i Rio — scalana między bazami przy każdym przebiegu):
+   hard bounce, mailbox full, user unknown, complained, suppressed
+   w Resend i nieprawidłowa składnia = adres **nigdy więcej** nie
+   dostaje e-maila. Soft bounce = pauza `EMAIL_SOFT_BOUNCE_PAUSE_DAYS`
+   dni; po `EMAIL_SOFT_BOUNCE_MAX` próbach suppression na stałe.
+   Udostarczony mail kasuje licznik soft bounce'ów.
+2. **Składnia** adresu.
+3. **MX domeny** przez DNS-over-HTTPS (Cloudflare, zapasowo Google),
+   z implicit-MX (A/AAAA) i Null MX. Definicjny brak MX odrzuca adres;
+   błąd zapytania DNS daje wynik `unverified` i **nie** odrzuca adresu.
+4. **SMTP probe** (`RCPT TO` bez wysyłania wiadomości, krótkie
+   timeouty, cache wyników w `email_verification_cache`): wykrywa
+   user unknown, mailbox full i catch-all. **Ograniczenie:** w GitHub
+   Actions wychodzący port 25 jest zwykle zablokowany, więc probe
+   najczęściej kończy się `unverified` — adres nie jest wtedy
+   odrzucany, decydują składnia + MX + suppression/bounce z Resend.
+   Część serwerów przyjmuje każdy `RCPT TO` i bounce'uje dopiero po
+   wysyłce; takie adresy łapie suppression po pierwszym bounce.
+
+Adresy osobiste (Gmail, Hotmail, Outlook, UOL, ...) są w pełni
+akceptowane — drobni przedsiębiorcy często mają tylko taką skrzynkę.
+Adresy rolowe (`contato@`, `atendimento@`, ...) i catch-all są
+oznaczane niższą pewnością, ale nie odrzucane.
+
+Zdarzenia dostaw z Resend trafiają do suppression dwiema drogami:
+polling na początku każdego cyklu (lista suppressions Resend +
+statusy ostatnich wysyłek; działa w GitHub Actions) oraz opcjonalny
+webhook `POST /api/webhooks/resend` na wdrożonym API (podpis Svix,
+sekret `RESEND_WEBHOOK_SECRET`; bez sekretu endpoint zwraca 503).
+
+Raport dzienny pokazuje liczbę adresów odrzuconych przed wysyłką
+wg powodu, bounce rate (24 h i łącznie), complained/suppressed oraz
+rozmiar suppression list. Konfiguracja: zmienne `EMAIL_VERIFICATION_*`,
+`EMAIL_SMTP_PROBE_*`, `EMAIL_SOFT_BOUNCE_*`, `RESEND_DELIVERY_SYNC_*`
+w `.env.example`.
+
+
 ## WhatsApp Twilio — hardening / AWS
 
 - Endpoint `POST /api/webhooks/twilio-whatsapp` wymaga prawidłowego nagłówka `X-Twilio-Signature`; walidacja używa `TWILIO_AUTH_TOKEN` i kanonicznego `PUBLIC_BASE_URL`.

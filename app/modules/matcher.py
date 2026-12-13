@@ -44,9 +44,21 @@ def match_providers_for_lead(
     # in Osasco can serve a lead in São Paulo (and vice versa).
     area_cities = {city.casefold() for city in REGION_CITIES}
     area_cities.add(str(lead["city"]).casefold())
+    # Wypisani i adresy na suppression list (hard bounce, mailbox full,
+    # complained, pauza po soft bounce) nie zajmują miejsc w limicie
+    # 3 usługodawców na lead — slot dostaje kolejny usługodawca.
     candidates = [
         prov for prov in db.fetch_all(
-            "SELECT * FROM providers WHERE LOWER(service_category) = LOWER(?)",
+            """
+            SELECT * FROM providers
+            WHERE LOWER(service_category) = LOWER(?)
+              AND LOWER(email) NOT IN (SELECT LOWER(email) FROM unsubscribed)
+              AND LOWER(email) NOT IN (
+                  SELECT email FROM email_suppressions
+                  WHERE permanent = 1
+                     OR (paused_until IS NOT NULL AND substr(replace(paused_until, 'T', ' '), 1, 19) > datetime('now'))
+              )
+            """,
             (lead["service_category"],),
         )
         if str(prov.get("city") or "").casefold() in area_cities

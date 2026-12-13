@@ -13,6 +13,7 @@ import httpx
 from app.config import ACTIVE_REGION, REGIONS, settings
 from app.database import Database
 from app.modules.aws_sync import sync_providers_from_aws_webservice
+from app.modules.email_verification import merge_suppression_state
 from app.modules.reporting import (
     render_markdown_report,
     render_cycle_diagnostics,
@@ -112,6 +113,16 @@ def _run_other_regions(args) -> dict:
             region.database_filename,
         )
         _restore_region_database(settings.database_path, region_db_path, region_key)
+        # Wspólna suppression list dla SP i Rio mimo osobnych baz SQLite:
+        # scal przed przebiegiem Rio i po nim (permanentny wpis wygrywa).
+        try:
+            merge_suppression_state(
+                Database(db_path=settings.database_path),
+                Database(db_path=region_db_path),
+            )
+        except Exception as exc:
+            print(f"[run_agent] suppression merge before {region_key} failed: {exc}",
+                  file=sys.stderr)
         env = {
             **os.environ,
             "LEAD_AGENT_REGION": region_key,
@@ -139,6 +150,14 @@ def _run_other_regions(args) -> dict:
         if args.report_email.strip():
             cmd.extend(["--report-email", args.report_email.strip()])
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        try:
+            merge_suppression_state(
+                Database(db_path=settings.database_path),
+                Database(db_path=region_db_path),
+            )
+        except Exception as exc:
+            print(f"[run_agent] suppression merge after {region_key} failed: {exc}",
+                  file=sys.stderr)
         _store_region_database(settings.database_path, region_db_path, region_key)
         results[region_key] = {
             "returncode": proc.returncode,

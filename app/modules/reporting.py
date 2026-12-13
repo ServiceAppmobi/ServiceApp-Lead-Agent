@@ -125,6 +125,90 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
         ),
     }
 
+    # Weryfikacja adresów przed wysyłką: pominięcia wg powodu, suppression
+    # list i bounce rate (zdarzenia dostaw z Resend: webhook/polling).
+    def _bounce_rate(bounced: int, sent: int) -> float:
+        return round(100.0 * bounced / sent, 2) if sent else 0.0
+
+    skips_24h = db.fetch_all(
+        """
+        SELECT reason, COUNT(*) as c FROM email_send_skips
+        WHERE created_at >= ? GROUP BY reason ORDER BY c DESC, reason
+        """,
+        (cutoff_24h,),
+    )
+    delivery_24h = db.fetch_one(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN event_type = 'bounced' THEN 1 ELSE 0 END), 0) as bounced,
+            COALESCE(SUM(CASE WHEN event_type = 'complained' THEN 1 ELSE 0 END), 0) as complained,
+            COALESCE(SUM(CASE WHEN event_type = 'suppressed' THEN 1 ELSE 0 END), 0) as suppressed,
+            COALESCE(SUM(CASE WHEN event_type IN ('delivered', 'opened', 'clicked') THEN 1 ELSE 0 END), 0) as delivered
+        FROM email_delivery_events WHERE created_at >= ?
+        """,
+        (cutoff_24h,),
+    )
+    delivery_total = db.fetch_one(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN event_type = 'bounced' THEN 1 ELSE 0 END), 0) as bounced,
+            COALESCE(SUM(CASE WHEN event_type = 'complained' THEN 1 ELSE 0 END), 0) as complained,
+            COALESCE(SUM(CASE WHEN event_type = 'suppressed' THEN 1 ELSE 0 END), 0) as suppressed
+        FROM email_delivery_events
+        """
+    )
+    real_sent_24h = db.fetch_one(
+        """
+        SELECT COUNT(*) as c FROM sent_emails
+        WHERE sent_at >= ? AND delivery_mode NOT LIKE 'dry_run%'
+        """,
+        (cutoff_24h,),
+    )["c"]
+    real_sent_total = db.fetch_one(
+        "SELECT COUNT(*) as c FROM sent_emails WHERE delivery_mode NOT LIKE 'dry_run%'"
+    )["c"]
+    email_verification = {
+        "skipped_24h": sum(int(r["c"]) for r in skips_24h),
+        "skipped_24h_by_reason": {r["reason"]: int(r["c"]) for r in skips_24h},
+        "skipped_total": db.fetch_one(
+            "SELECT COUNT(*) as c FROM email_send_skips"
+        )["c"],
+        "suppressed_permanent": db.fetch_one(
+            "SELECT COUNT(*) as c FROM email_suppressions WHERE permanent = 1"
+        )["c"],
+        "suppressed_paused": db.fetch_one(
+            """
+            SELECT COUNT(*) as c FROM email_suppressions
+            WHERE permanent = 0 AND paused_until IS NOT NULL
+              AND substr(replace(paused_until, 'T', ' '), 1, 19) > datetime('now')
+            """
+        )["c"],
+        "suppressions_by_reason": {
+            r["reason"]: int(r["c"])
+            for r in db.fetch_all(
+                """
+                SELECT reason, COUNT(*) as c FROM email_suppressions
+                GROUP BY reason ORDER BY c DESC, reason
+                """
+            )
+        },
+        "delivery_24h": delivery_24h,
+        "delivery_total": delivery_total,
+        "real_sent_24h": real_sent_24h,
+        "real_sent_total": real_sent_total,
+        "bounce_rate_24h_pct": _bounce_rate(int(delivery_24h["bounced"]), int(real_sent_24h)),
+        "bounce_rate_total_pct": _bounce_rate(int(delivery_total["bounced"]), int(real_sent_total)),
+        "verification_cache_by_status": {
+            r["status"]: int(r["c"])
+            for r in db.fetch_all(
+                """
+                SELECT status, COUNT(*) as c FROM email_verification_cache
+                GROUP BY status ORDER BY c DESC, status
+                """
+            )
+        },
+    }
+
     return {
         "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "mode": "DRY_RUN" if settings.dry_run else "PRODUCTION",
@@ -138,6 +222,7 @@ def collect_report_metrics(db: Database) -> Dict[str, Any]:
         "ab_test": ab_rows,
         "sold_leads": sold_leads,
         "last_24h": last_24h,
+        "email_verification": email_verification,
     }
 
 
@@ -204,6 +289,31 @@ def render_markdown_report(db: Database) -> str:
             lines.append(
                 f"| {ab['subject_version']} | {ab['sent']} | {ab['opened']} | {ab['clicked_buy']} | {ab['clicked_download']} |"
             )
+
+    ev = m["email_verification"]
+    lines.extend([
+        "",
+        "### Email Verification & Deliverability (pre-send checks)",
+        "| Metric | Last 24h | All time |",
+        "|---|---:|---:|",
+        f"| Rejected before sending (verification/suppression) | **{ev['skipped_24h']}** | **{ev['skipped_total']}** |",
+        f"| Bounced (Resend events) | **{ev['delivery_24h']['bounced']}** | **{ev['delivery_total']['bounced']}** |",
+        f"| **Bounce rate** (bounced / real sends) | **{ev['bounce_rate_24h_pct']:.2f}%** ({ev['delivery_24h']['bounced']}/{ev['real_sent_24h']}) | **{ev['bounce_rate_total_pct']:.2f}%** ({ev['delivery_total']['bounced']}/{ev['real_sent_total']}) |",
+        f"| Complained (spam) | {ev['delivery_24h']['complained']} | {ev['delivery_total']['complained']} |",
+        f"| Suppressed by Resend | {ev['delivery_24h']['suppressed']} | {ev['delivery_total']['suppressed']} |",
+        f"| Suppression list (permanent / soft-bounce pause) | — | **{ev['suppressed_permanent']}** / {ev['suppressed_paused']} |",
+        "",
+    ])
+    if ev["skipped_24h_by_reason"]:
+        lines.extend(["Rejected before sending in last 24h, by reason:", ""])
+        for reason, count in ev["skipped_24h_by_reason"].items():
+            lines.append(f"- `{reason}`: {count}")
+        lines.append("")
+    if ev["suppressions_by_reason"]:
+        lines.extend(["Suppression list by reason:", ""])
+        for reason, count in ev["suppressions_by_reason"].items():
+            lines.append(f"- `{reason}`: {count}")
+        lines.append("")
 
     if m["sold_leads"]:
         lines.extend(
@@ -333,6 +443,23 @@ def send_daily_email_report(
                 f"{html_lib.escape(json.dumps(details, ensure_ascii=False, indent=2))}</pre>"
             )
 
+    ev = m["email_verification"]
+    skip_reasons_html = "".join(
+        f"<tr><td style=\"padding:4px;\">Rejected before sending — {html_lib.escape(reason)}</td>"
+        f"<td align=\"right\" style=\"padding:4px;\"><strong>{count}</strong></td></tr>"
+        for reason, count in ev["skipped_24h_by_reason"].items()
+    )
+    email_verification_html = f"""
+    <h3 style="margin:20px 0 8px;font-size:15px;color:#0F1B2D;">Email Verification &amp; Deliverability</h3>
+    <table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;font-size:13px;">
+      <tr style="border-bottom:1px solid #EDF2F8;"><td style="padding:4px;">Rejected before sending — last 24h (total)</td><td align="right" style="padding:4px;"><strong>{ev['skipped_24h']}</strong> ({ev['skipped_total']})</td></tr>
+      {skip_reasons_html}
+      <tr style="border-bottom:1px solid #EDF2F8;"><td style="padding:4px;">Bounced — last 24h (total)</td><td align="right" style="padding:4px;"><strong>{ev['delivery_24h']['bounced']}</strong> ({ev['delivery_total']['bounced']})</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td style="padding:4px;"><strong>Bounce rate</strong> — last 24h (total)</td><td align="right" style="padding:4px;"><strong>{ev['bounce_rate_24h_pct']:.2f}%</strong> ({ev['bounce_rate_total_pct']:.2f}%)</td></tr>
+      <tr style="border-bottom:1px solid #EDF2F8;"><td style="padding:4px;">Complained / suppressed by Resend — last 24h</td><td align="right" style="padding:4px;">{ev['delivery_24h']['complained']} / {ev['delivery_24h']['suppressed']}</td></tr>
+      <tr><td style="padding:4px;">Suppression list (permanent / soft-bounce pause)</td><td align="right" style="padding:4px;"><strong>{ev['suppressed_permanent']}</strong> / {ev['suppressed_paused']}</td></tr>
+    </table>"""
+
     subject = (
         f"[{ACTIVE_REGION.abbreviation} Daily Report] Leads 24h: {m['last_24h']['leads']['approved']} "
         f"(total {l['approved']}) | Offers Sent 24h: {m['last_24h']['emails']['total_sent']} "
@@ -355,6 +482,7 @@ def send_daily_email_report(
       <tr style="border-bottom:1px solid #EDF2F8;"><td>DOWNLOAD SERVICEAPP Clicks — last 24h (total)</td><td align="right"><strong>{m['last_24h']['emails']['clicked_download']}</strong> ({e['clicked_download']})</td></tr>
       <tr style="background:#EAF3FF;"><td><strong>Paid Leads (Unlocked Client Contact)</strong></td><td align="right"><strong style="color:#1E7AFF;font-size:16px;">{l['sold']}</strong></td></tr>
     </table>
+    {email_verification_html}
     {leads_list_html}
     {leads_by_city_html}
     {crawl_sources_html}
