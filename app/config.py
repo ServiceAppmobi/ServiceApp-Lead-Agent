@@ -412,6 +412,11 @@ class Settings:
     min_estimated_value_brl: int = int(os.getenv("MIN_ESTIMATED_VALUE_BRL", "120"))
     max_daily_emails: int = int(os.getenv("MAX_DAILY_EMAILS", "100"))
     max_providers_per_lead: int = int(os.getenv("MAX_PROVIDERS_PER_LEAD", "3"))
+    # On-demand provider web search for leads with no database match.
+    enable_provider_web_search: bool = _env_bool("ENABLE_PROVIDER_WEB_SEARCH", True)
+    provider_search_max_queries_per_lead: int = int(
+        os.getenv("PROVIDER_SEARCH_MAX_QUERIES_PER_LEAD", "6")
+    )
     max_distance_km: float = float(os.getenv("MAX_DISTANCE_KM", "25.0"))
     enforce_send_hours: bool = _env_bool("ENFORCE_SEND_HOURS", False)
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
