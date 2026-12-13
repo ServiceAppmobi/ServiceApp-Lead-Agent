@@ -650,7 +650,9 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
     def fake_post(url, **kwargs):
         query = kwargs["json"]["q"]
         calls.append(query)
-        if '"encanador"' in query:
+        if "site:facebook.com" in query:
+            results = []
+        elif '"encanador"' in query:
             results = [
                 {
                     "title": "Preciso de encanador urgente em Guarulhos",
@@ -683,9 +685,12 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
         db = _make_temp_db()
         stats = CrawlStats()
         inserted = crawl_public_web_requests(db, stats=stats)
-        assert len(calls) == len(PROFESSIONS)
-        assert len(inserted) == 1
-        assert stats.rejections["stale_or_undated"] == 1
+        # One query per profession plus the site:facebook.com queries.
+        assert len(calls) == len(PROFESSIONS) + 4
+        assert sum("site:facebook.com" in call for call in calls) == 4
+        # "2 days ago" is a usable relative date, so both genuine requests pass.
+        assert len(inserted) == 2
+        assert "stale_or_undated" not in stats.rejections
         assert stats.rejections["provider_ad_or_chatter"] == 1
         raw = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
         assert raw["post_date"] == today
@@ -1368,3 +1373,291 @@ def test_cleaner_recognizes_sp_abbreviation_and_rejects_company_ads() -> None:
 
 
 
+
+
+def test_urgency_word_with_service_and_location_passes_intent_filter() -> None:
+    from app.modules.crawler import _matches_sp_service_request
+
+    # Service + SP+50 km location + urgency/intent word is enough now.
+    assert _matches_sp_service_request("Encanador urgente em Osasco")
+    assert _matches_sp_service_request("Chaveiro hoje em Guarulhos")
+    assert _matches_sp_service_request("Eletricista agora em Santo André")
+    assert _matches_sp_service_request("Quem indica pintor em Mauá?")
+    # Still no service term / no location / provider ad -> rejected.
+    assert not _matches_sp_service_request("Urgente hoje em Osasco, me ajudem")
+    assert not _matches_sp_service_request("Encanador urgente no Rio de Janeiro")
+    assert not _matches_sp_service_request(
+        "Encanador em Osasco hoje, solicite orçamento, atendemos em toda a região"
+    )
+
+
+def test_crawler_limits_and_matching_radius_defaults() -> None:
+    import inspect
+
+    from app.config import settings
+    from app.modules.crawler import (
+        crawl_free_web_saopaulo,
+        crawl_gemini_google_search_saopaulo,
+        crawl_public_reddit_saopaulo,
+        crawl_public_web_requests,
+    )
+
+    assert inspect.signature(crawl_gemini_google_search_saopaulo).parameters[
+        "max_per_profession"
+    ].default == 20
+    assert inspect.signature(crawl_public_reddit_saopaulo).parameters["limit"].default == 50
+    assert inspect.signature(crawl_public_web_requests).parameters[
+        "max_results_per_query"
+    ].default == 20
+    assert inspect.signature(crawl_free_web_saopaulo).parameters[
+        "max_per_profession"
+    ].default == 12
+    assert settings.max_distance_km == 25.0
+
+
+def test_undated_fresh_source_result_kept_at_lower_confidence(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules.cleaner import clean_unprocessed_posts
+    from app.modules.crawler import CrawlStats, _exact_search_date, _ingest_search_items
+
+    assert _exact_search_date("2 days ago")
+    assert _exact_search_date("há 3 dias")
+    assert _exact_search_date("ontem")
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    db = _make_temp_db()
+    stats = CrawlStats()
+    item = {
+        "text": "Preciso de encanador urgente em Guarulhos para vazamento na pia",
+        "city": "Guarulhos",
+        "post_date": None,
+        "author_url": "https://www.facebook.com/groups/exemplo/posts/123",
+    }
+    # Without indicated source freshness an undated result is still dropped...
+    assert _ingest_search_items(db, [item], "Public web", stats, 20, 14) == []
+    assert stats.rejections["stale_or_undated"] == 1
+    # ...but with a freshness window it is kept, undated, at capped confidence.
+    inserted = _ingest_search_items(
+        db, [item], "Public web", stats, 20, 14, allow_undated=True,
+    )
+    assert len(inserted) == 1
+    raw = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
+    assert raw["post_date"] == ""
+    lead = clean_unprocessed_posts(db)[0]
+    assert lead["has_location"] == 1
+    assert 0.65 <= lead["confidence"] <= 0.70
+
+
+def test_located_lead_passes_at_065_confidence() -> None:
+    from app.modules.verifier import verify_lead
+
+    db = _make_temp_db()
+    lead = {
+        "lead_id": "lead_conf_test",
+        "is_spam": 0,
+        "is_buy_intent": 1,
+        "service_category": "encanador",
+        "city": "Guarulhos",
+        "has_location": 1,
+        "confidence": 0.70,
+        "estimated_value_brl": 350,
+        "author_url": "",
+    }
+    assert verify_lead(db, lead) == (True, "ok")
+    assert verify_lead(db, {**lead, "confidence": 0.60})[0] is False
+
+
+def test_matcher_uses_neighbouring_cities_within_25_km() -> None:
+    from app.config import SAO_PAULO_AREA_CITIES
+
+    db = _make_temp_db()
+    for provider_id, city in (
+        ("prov_osasco", "Osasco"),          # ~17 km from central São Paulo
+        ("prov_mogi", "Mogi das Cruzes"),   # >25 km away
+    ):
+        lat, lng = SAO_PAULO_AREA_CITIES[city]
+        db.upsert_provider({
+            "provider_id": provider_id,
+            "name": f"Encanador {city}",
+            "email": f"{provider_id}@example.com",
+            "service_category": "encanador",
+            "city": city,
+            "lat": lat,
+            "lng": lng,
+            "languages": ["pt"],
+        })
+    lead = {
+        "lead_id": "lead_match_test",
+        "service_category": "encanador",
+        "city": "São Paulo",
+        "lat": -23.5505,
+        "lng": -46.6333,
+        "language": "pt",
+    }
+    matched = match_providers_for_lead(db, lead)
+    assert [m["provider_id"] for m in matched] == ["prov_osasco"]
+    assert matched[0]["distance_km"] <= 25.0
+
+
+def test_report_shows_last_24h_next_to_historical_totals() -> None:
+    from app.modules.reporting import collect_report_metrics, render_markdown_report
+
+    db = _make_temp_db()
+    run_full_cycle(db, load_demo=True, crawl_reddit=False)
+    metrics = collect_report_metrics(db)
+    assert metrics["last_24h"]["raw_posts"] == metrics["raw_total"] == 9
+    assert metrics["last_24h"]["leads"]["approved"] == metrics["leads"]["approved"]
+    assert metrics["last_24h"]["emails"]["total_sent"] == metrics["emails"]["total_sent"]
+    md = render_markdown_report(db)
+    assert "| Metric | Last 24h | All time |" in md
+
+
+def test_personal_provider_email_is_not_rejected() -> None:
+    from app.modules.provider_discovery import extract_public_email_from_html
+
+    assert extract_public_email_from_html(
+        '<a href="mailto:joao.eletricista@gmail.com">contato</a>'
+    ) == "joao.eletricista@gmail.com"
+    assert extract_public_email_from_html("maria.diarista@hotmail.com") == (
+        "maria.diarista@hotmail.com"
+    )
+
+
+def test_verify_email_mx_accepts_personal_and_rejects_no_mx(monkeypatch) -> None:
+    from app.modules import provider_discovery as pd
+
+    pd._MX_CACHE.clear()
+    answers = {
+        ("gmail.com", "MX"): [{"data": "5 gmail-smtp-in.l.google.com."}],
+        ("no-mail.example.org", "MX"): [],
+        ("no-mail.example.org", "A"): [],
+    }
+    monkeypatch.setattr(
+        pd, "_dns_records", lambda domain, rtype: answers.get((domain, rtype), []),
+    )
+    assert pd.verify_email_mx("joao.eletricista@gmail.com") is True
+    assert pd.verify_email_mx("contato@no-mail.example.org") is False
+    assert pd.verify_email_mx("not-an-email") is False
+    pd._MX_CACHE.clear()
+
+
+def test_on_demand_provider_search_saves_mx_verified_provider(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules import provider_discovery as pd
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "brave_search_api_key", "")
+    monkeypatch.setattr(settings, "serper_api_key", "")
+    queries = []
+
+    def fake_search(query, max_results=8):
+        queries.append(query)
+        if "contato email" in query and "Osasco" in query:
+            return [
+                {
+                    "url": "https://encanador-osasco.example-site.com.br",
+                    "title": "Encanador Osasco - João",
+                    "snippet": "Atendimento urgente, contato joao.encanador@gmail.com",
+                },
+                {
+                    "url": "https://sem-email.example-site.com.br",
+                    "title": "Encanador sem e-mail",
+                    "snippet": "Ligue agora",
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(pd, "_search_provider_web", fake_search)
+    monkeypatch.setattr(pd, "fetch_public_email_from_website", lambda url, timeout=4.0: None)
+    monkeypatch.setattr(pd, "verify_email_mx", lambda email: email.endswith("@gmail.com"))
+
+    db = _make_temp_db()
+    lead = {
+        "lead_id": "lead_ondemand_1",
+        "service_category": "encanador",
+        "city": "Osasco",
+        "neighborhood": "",
+        "lat": -23.5324,
+        "lng": -46.7916,
+        "language": "pt",
+    }
+    result = pd.discover_providers_for_lead(db, lead, max_queries=2, target=1)
+    assert result["queries_used"] == 1  # stops once target reached
+    assert len(result["saved"]) == 1
+    assert result["saved"][0]["email"] == "joao.encanador@gmail.com"
+    stored = db.fetch_one(
+        "SELECT * FROM providers WHERE email = ?", ("joao.encanador@gmail.com",),
+    )
+    assert stored is not None
+    assert stored["city"] == "Osasco"
+    assert stored["provider_source"] == "on_demand_web_search"
+    # Second time the provider is already in the database: no duplicate save.
+    again = pd.discover_providers_for_lead(db, lead, max_queries=2, target=1)
+    assert again["saved"] == []
+    assert again["skipped_existing"] == 1
+    assert again["queries_used"] <= 2
+
+
+def test_pipeline_searches_internet_when_lead_has_no_db_match(monkeypatch) -> None:
+    from app.config import settings
+    from app.modules import provider_discovery as pd
+    from app.modules.crawler import ingest_raw_post
+    from app.models import RawPostIn
+
+    monkeypatch.setattr(settings, "gemini_api_key", "")
+    monkeypatch.setattr(settings, "dry_run", True)
+    monkeypatch.setattr(
+        pd, "_search_provider_web",
+        lambda query, max_results=8: [{
+            "url": "https://chaveiro-guarulhos.example-site.com.br",
+            "title": "Chaveiro Guarulhos 24h",
+            "snippet": "Contato: chaveiro.guarulhos@hotmail.com",
+        }],
+    )
+    monkeypatch.setattr(pd, "verify_email_mx", lambda email: True)
+
+    db = _make_temp_db()  # empty provider base: no database match possible
+    ingest_raw_post(db, RawPostIn(
+        source="Test",
+        text="Preciso de chaveiro urgente em Guarulhos, chave quebrou na fechadura",
+        author_name="Cliente",
+        author_url="https://www.facebook.com/groups/exemplo/posts/999",
+        language="pt",
+        location_city="Guarulhos",
+        post_date="2026-12-13",
+    ))
+    result = run_full_cycle(db, ensure_seed_providers=False)
+    assert result["approved_leads"] == 1
+    assert result["providers_discovered"] == 1
+    assert result["provider_search"][0]["queries_used"] <= (
+        settings.provider_search_max_queries_per_lead
+    )
+    # Offer goes out through the normal sender, still in DRY_RUN.
+    assert len(result["emails_sent"]) == 1
+    assert result["emails_sent"][0]["delivery_mode"] == "dry_run"
+    provider = db.fetch_one(
+        "SELECT * FROM providers WHERE email = ?", ("chaveiro.guarulhos@hotmail.com",),
+    )
+    assert provider is not None
+
+
+def test_scheduled_run_enables_free_and_public_web(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.config import settings
+    from run_agent import _resolve_crawler_flags
+
+    scheduled = SimpleNamespace(
+        gemini_search=True, google_news_rss=True, bluesky=True, threads=True,
+        reddit=True, public_web_search=None, free_web=None,
+    )
+    monkeypatch.setattr(settings, "brave_search_api_key", "")
+    monkeypatch.setattr(settings, "serper_api_key", "")
+    # Free web needs no key; public web stays off without Brave/Serper.
+    assert _resolve_crawler_flags(scheduled) == (False, True)
+    monkeypatch.setattr(settings, "serper_api_key", "test-key")
+    assert _resolve_crawler_flags(scheduled) == (True, True)
+    # Explicit opt-outs win.
+    scheduled.public_web_search = False
+    scheduled.free_web = False
+    assert _resolve_crawler_flags(scheduled) == (False, False)

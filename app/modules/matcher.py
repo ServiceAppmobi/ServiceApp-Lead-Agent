@@ -4,7 +4,7 @@ import json
 import math
 from typing import Any, Dict, List
 
-from app.config import settings
+from app.config import SAO_PAULO_AREA_CITIES, settings
 from app.database import Database
 
 
@@ -30,7 +30,8 @@ def match_providers_for_lead(
     """
     Moduł 3: MATCHER
     1. service_category MUSI się zgadzać (1:1).
-    2. city MUSI się zgadzać + odległość <= max_distance_km (domyślnie 15 km).
+    2. Usługodawca z tego samego miasta albo sąsiedniego miasta z listy
+       SP+50 km, w promieniu max_distance_km (domyślnie 25 km).
     3. Priorytet języka: najpierw usługodawcy znający język klienta (np. en/pl), potem lokalny (pt).
     4. Strategia akwizycji: najpierw nowi usługodawcy (has_serviceapp=0), potem bliżsi geograficznie.
     5. Max 3 usługodawców na 1 lead.
@@ -38,14 +39,18 @@ def match_providers_for_lead(
     limit = max_providers or settings.max_providers_per_lead
     radius = max_distance_km or settings.max_distance_km
 
-    candidates = db.fetch_all(
-        """
-        SELECT * FROM providers
-        WHERE LOWER(service_category) = LOWER(?)
-          AND LOWER(city) = LOWER(?)
-        """,
-        (lead["service_category"], lead["city"]),
-    )
+    # Neighbouring municipalities from the SP+50 km list are eligible too;
+    # the haversine radius below is the real geographic gate, so a provider
+    # in Osasco can serve a lead in São Paulo (and vice versa).
+    area_cities = {city.casefold() for city in SAO_PAULO_AREA_CITIES}
+    area_cities.add(str(lead["city"]).casefold())
+    candidates = [
+        prov for prov in db.fetch_all(
+            "SELECT * FROM providers WHERE LOWER(service_category) = LOWER(?)",
+            (lead["service_category"],),
+        )
+        if str(prov.get("city") or "").casefold() in area_cities
+    ]
 
     lead_lat = float(lead.get("lat") or -23.5505)
     lead_lng = float(lead.get("lng") or -46.6333)
@@ -74,6 +79,7 @@ def match_providers_for_lead(
         sort_key = (
             0 if exact_lang else 1,
             0 if not prov["has_serviceapp"] else 1,
+            0 if str(prov.get("city") or "").casefold() == str(lead["city"]).casefold() else 1,
             dist,
         )
         enriched = dict(prov)
