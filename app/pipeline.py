@@ -20,7 +20,10 @@ from app.modules.crawler import (
     seed_sao_paulo_providers,
 )
 from app.modules.matcher import match_providers_for_lead
-from app.modules.provider_discovery import discover_providers_gemini_saopaulo
+from app.modules.provider_discovery import (
+    discover_providers_for_lead,
+    discover_providers_gemini_saopaulo,
+)
 from app.modules.sender import send_lead_email
 from app.modules.twilio_notifier import send_twilio_alert
 from app.modules.verifier import verify_lead, verify_provider_can_receive
@@ -45,6 +48,7 @@ def run_full_cycle(
     summary: Dict[str, Any] = {
         "providers_seeded": 0,
         "providers_discovered": 0,
+        "provider_search": [],
         "crawled_raw_posts": 0,
         "crawl_sources": {},
         "crawl_diagnostics": {},
@@ -131,7 +135,22 @@ def run_full_cycle(
 
         # 3. MATCHER (max 3 najbliższych usługodawców)
         matched = match_providers_for_lead(db, lead)
-        if len(matched) < settings.max_providers_per_lead and settings.gemini_api_key:
+        searched_on_demand = False
+        if not matched and settings.enable_provider_web_search:
+            searched_on_demand = True
+            # No provider in the database near this lead: search the internet
+            # (company sites, catalogues, search engines) around the lead,
+            # MX-verify and save what we find, then match again. Sending
+            # still goes through the verifier/sender below (1 mail/day per
+            # provider, global daily cap, send hours, DRY_RUN).
+            search = discover_providers_for_lead(db, lead)
+            summary["provider_search"].append(
+                {**search, "saved": [p["provider_id"] for p in search["saved"]]}
+            )
+            summary["providers_discovered"] += len(search["saved"])
+            if search["saved"]:
+                matched = match_providers_for_lead(db, lead)
+        if not searched_on_demand and len(matched) < settings.max_providers_per_lead and settings.gemini_api_key:
             newly_found = discover_providers_gemini_saopaulo(
                 db,
                 lead["service_category"],
