@@ -19,6 +19,8 @@ from app.config import (
 from app.database import Database
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+# Personal mailboxes (gmail.com, hotmail.com, outlook.com, yahoo.com, ...)
+# are deliberately NOT ignored: most small providers in SP use them.
 IGNORED_EMAIL_DOMAINS = (
     "example.com",
     "sentry.io",
@@ -186,7 +188,9 @@ def discover_providers_gemini_saopaulo(
     prompt = (
         f"Use Google Search to find up to {max_results} REAL local businesses or independent service providers "
         f"for '{prof.label_pt}' ({profession_slug}) in {search_location}, Brazil. "
-        f"Look for businesses that have a public website or public business email address (e.g., contato@..., atendimento@..., comercial@...). "
+        f"Look for businesses and independent providers that have a public website or a publicly listed email address. "
+        "Personal mailboxes (e.g. gmail.com, hotmail.com, outlook.com) are welcome and must NOT be rejected — "
+        "small providers usually use them. "
         f"Do NOT invent fake emails — only include an email if it is publicly listed, or leave email empty and include their real website URL. "
         f"Return ONLY a JSON array: "
         f'[{{"name": "business name", "email": "public email or empty string", "website": "https://...", "phone": "+55 11 ...", "neighborhood": "bairro in SP"}}].'
