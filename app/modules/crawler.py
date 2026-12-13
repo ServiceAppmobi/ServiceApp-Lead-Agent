@@ -172,7 +172,7 @@ _REDDIT_PULLPUSH_QUERIES = (
 
 def _service_request_rejection(text: str, require_geo: bool = True) -> str:
     """Sprawdza, czy tekst zawiera intencję zakupową, słowo kluczowe usługi oraz (opcjonalnie) lokalizację SP."""
-    if len((text or "").strip()) < 15:
+    if len((text or "").strip()) < 10:
         return "short_text"
 
     lower_text = text.lower()
@@ -214,6 +214,17 @@ def _service_request_rejection(text: str, require_geo: bool = True) -> str:
             "preciso arrumar",
             "orçamento para",
             "orcamento para",
+            # Urgency alone is intent when paired with a service term and a
+            # service-area location (checked below), e.g.
+            # "Encanador urgente em Osasco" / "Chaveiro hoje em Guarulhos".
+            "urgente",
+            "urgência",
+            "urgencia",
+            "hoje",
+            "agora",
+            "quem indica",
+            "preciso",
+            "procuro",
         )
     )
     if not any(phrase in lower_text for phrase in all_intent_phrases):
@@ -354,16 +365,60 @@ def _exact_search_date(value: str) -> str:
             return datetime.strptime(value, date_format).date().isoformat()
         except ValueError:
             continue
+    # Relative ages reported by search backends ("2 days ago", "há 3 dias",
+    # "ontem", "5 hours ago") are a usable publication date.
+    lowered = value.casefold()
+    today = datetime.now(timezone.utc).date()
+    if lowered in ("today", "hoje", "agora", "now"):
+        return today.isoformat()
+    if lowered in ("yesterday", "ontem"):
+        return (today - timedelta(days=1)).isoformat()
+    relative = re.fullmatch(
+        r"(?:há\s+)?(\d+)\s*(minutes?|mins?|minutos?|hours?|horas?|days?|dias?|weeks?|semanas?)"
+        r"(?:\s+ago|\s+atrás)?",
+        lowered,
+    )
+    if relative:
+        amount = int(relative.group(1))
+        unit = relative.group(2)
+        if unit.startswith(("week", "semana")):
+            delta = timedelta(weeks=amount)
+        elif unit.startswith(("day", "dia")):
+            delta = timedelta(days=amount)
+        elif unit.startswith(("hour", "hora")):
+            delta = timedelta(hours=amount)
+        else:
+            delta = timedelta(minutes=amount)
+        return (today - delta).isoformat()
     return ""
+
+
+def _facebook_search_queries(city_query: str) -> List[str]:
+    """site:facebook.com queries for public group/page posts, run through the
+    existing search backends (Brave/Serper) and Google News RSS."""
+    return [
+        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "alguém indica") '
+        f'(eletricista OR encanador OR chaveiro OR "ar condicionado") ({city_query})',
+        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "alguém indica") '
+        f'(diarista OR faxineira OR pintor OR pedreiro OR "marido de aluguel") ({city_query})',
+        f'site:facebook.com ("preciso" OR "procuro" OR "indicação" OR "urgente") '
+        f'(mecânico OR frete OR mudança OR carreto OR veterinário) ({city_query})',
+        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "urgente hoje") '
+        f'(jardineiro OR "conserto de celular" OR dedetização OR montador) ({city_query})',
+    ]
 
 
 def crawl_public_web_requests(
     db: Database,
     max_age_days: int = 14,
-    max_results_per_query: int = 10,
+    max_results_per_query: int = 20,
     stats: Optional[CrawlStats] = None,
 ) -> List[str]:
-    """Search public web indexes for fresh, dated customer requests in rotating city groups."""
+    """Search public web indexes for fresh customer requests in rotating city
+    groups, including site:facebook.com queries. The backend freshness window
+    (Brave `freshness` / Serper `tbs` + `after:`) counts as indicated
+    freshness, so undated hits are kept at lower confidence instead of being
+    dropped."""
     stats = stats or CrawlStats()
     inserted_ids: List[str] = []
     if not settings.brave_search_api_key and not settings.serper_api_key:
@@ -378,13 +433,18 @@ def crawl_public_web_requests(
     freshness = "pm" if max_age_days > 7 else "pw"
     tbs = "qdr:m" if max_age_days > 7 else "qdr:w"
 
+    planned_queries = []
     for slug, cfg in PROFESSIONS.items():
         service_terms = " OR ".join(f'"{term}"' for term in cfg.keywords_pt[:4])
-        query = (
+        planned_queries.append((slug, (
             f'({city_query}) ("procuro" OR "preciso de" OR "alguém indica" OR '
             f'"quem conhece" OR "me indiquem" OR "socorro" OR "preciso consertar") '
             f'({service_terms}) after:{cutoff}'
-        )
+        )))
+    for index, facebook_query in enumerate(_facebook_search_queries(city_query)):
+        planned_queries.append((f"facebook{index + 1}", f"{facebook_query} after:{cutoff}"))
+
+    for slug, query in planned_queries:
         stats.queries.append(query)
         if settings.brave_search_api_key:
             hits = _search_brave_web(
@@ -412,7 +472,7 @@ def crawl_public_web_requests(
             })
         inserted_ids.extend(_ingest_search_items(
             db, items, f"Public web {backend} {slug}", stats,
-            max_results_per_query, max_age_days,
+            max_results_per_query, max_age_days, allow_undated=True,
         ))
     return inserted_ids
 
@@ -519,7 +579,7 @@ def _ingest_reddit_items(
 
 def crawl_public_reddit_saopaulo(
     db: Database,
-    limit: int = 25,
+    limit: int = 50,
     max_age_days: int = 14,
     stats: Optional[CrawlStats] = None,
 ) -> List[str]:
@@ -587,7 +647,7 @@ def crawl_public_reddit_saopaulo(
         try:
             resp = httpx.get(
                 f"{base_url}/search{suffix}",
-                params={"q": query_str, "sort": "new", "t": "month", "limit": min(limit, 25)},
+                params={"q": query_str, "sort": "new", "t": "month", "limit": min(limit, 50)},
                 headers=headers,
                 timeout=8.0,
             )
@@ -615,7 +675,7 @@ def crawl_public_reddit_saopaulo(
                         "after": int(cutoff_ts),
                         "sort": "desc",
                         "sort_type": "created_utc",
-                        "size": 15,
+                        "size": 30,
                     },
                     headers={"User-Agent": ua},
                     timeout=8.0,
@@ -635,16 +695,28 @@ def crawl_public_reddit_saopaulo(
 
 
 def crawl_free_web_saopaulo(
-    db: Database, max_per_profession: int = 5, stats: Optional[CrawlStats] = None,
+    db: Database, max_per_profession: int = 12, stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
     Crawler webowy dla zawodów w São Paulo: korzysta z Brave Search API lub Serper.dev,
-    jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML.
+    jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML
+    (bez klucza API). Wyniki przechodzą ten sam filtr intencji/usługi/lokalizacji
+    co inne źródła; brak dokładnej daty obniża pewność leada (cleaner), zamiast
+    odrzucać wynik.
     """
     inserted_ids: List[str] = []
     stats = stats or CrawlStats()
-    for slug, cfg in PROFESSIONS.items():
-        query = f'("procuro" OR "preciso" OR "alguém indica") "{cfg.label_pt.lower()}" "São Paulo"'
+    planned = [
+        (slug, f'("procuro" OR "preciso" OR "alguém indica" OR "quem indica" OR "urgente") '
+               f'"{cfg.label_pt.lower()}" "São Paulo"')
+        for slug, cfg in PROFESSIONS.items()
+    ]
+    planned.extend(
+        (f"facebook{index + 1}", query)
+        for index, query in enumerate(_facebook_search_queries('"São Paulo" OR "Guarulhos" OR "Osasco"'))
+    )
+    for slug, query in planned:
+        stats.queries.append(query)
         if settings.brave_search_api_key:
             hits = _search_brave_web(query, max_results=max_per_profession, stats=stats)
         elif settings.serper_api_key:
@@ -654,7 +726,9 @@ def crawl_free_web_saopaulo(
         stats.fetched += len(hits)
         for hit in hits:
             full_text = f"{hit['title']}. {hit['snippet']}".strip()
-            if len(full_text) < 20:
+            reason = _service_request_rejection(full_text)
+            if reason:
+                stats.reject(reason)
                 continue
             post = RawPostIn(
                 source=f"FreeWeb SP ({slug})",
@@ -662,6 +736,8 @@ def crawl_free_web_saopaulo(
                 author_name="Cliente Web SP",
                 author_url=hit["url"],
                 language="pt",
+                location_city=find_service_area_city(full_text),
+                post_date=_exact_search_date(str(hit.get("post_date") or "")),
             )
             raw_id = _ingest_candidate(db, post, stats)
             if raw_id:
@@ -767,7 +843,12 @@ def _candidate_location(
 def _ingest_search_items(
     db: Database, items: List[Any], source: str, stats: CrawlStats,
     max_results: int, max_age_days: int, threads_only: bool = False,
+    allow_undated: bool = False,
 ) -> List[str]:
+    """Ingest search hits. An exact stale date is always rejected; a missing
+    exact date is kept (post_date="") only when the source indicated freshness
+    (allow_undated: search freshness window / date-constrained prompt), and
+    the cleaner caps such leads' confidence."""
     stats.fetched += len(items)
     stats.not_evaluated += max(0, len(items) - max_results)
     inserted = []
@@ -775,8 +856,11 @@ def _ingest_search_items(
         if not isinstance(item, dict):
             stats.reject("invalid_item")
             continue
-        date = str(item.get("post_date") or "")
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) or not is_recent_post_date(date, max_age_days):
+        date = _exact_search_date(str(item.get("post_date") or ""))
+        if date and not is_recent_post_date(date, max_age_days):
+            stats.reject("stale_or_undated")
+            continue
+        if not date and not allow_undated:
             stats.reject("stale_or_undated")
             continue
         url = str(item.get("author_url") or "").strip()
@@ -793,7 +877,7 @@ def _ingest_search_items(
             stats.reject("unverified_location")
             continue
         post = RawPostIn(
-            source=f"{source} ({city}, {date}): {str(item.get('source') or 'Web')[:45]}",
+            source=f"{source} ({city}, {date or 'undated, source-freshness'}): {str(item.get('source') or 'Web')[:45]}",
             text=text[:1000], author_url=url[:300],
             author_name=str(item.get("author_name") or "Cliente")[:80],
             language=str(item.get("language") or "pt")[:5],
@@ -830,7 +914,7 @@ def _build_gemini_sp_search_prompts(
         "verified from its local community or post-specific page context. Never infer "
         "location from the search query, service ads, footers or other posts. "
         "Do not return directory pages, aggregated requests or testimonials. "
-        "The application will separately reject stale, undated or unlocated candidates. "
+        "The application will separately reject stale or unlocated candidates; undated ones are kept at lower confidence. "
     )
     response_format = (
         f"Return ONLY a JSON array with up to {max_results} items and keys "
@@ -867,7 +951,7 @@ def _build_gemini_sp_search_prompts(
 
 def crawl_gemini_google_search_saopaulo(
     db: Database,
-    max_per_profession: int = 8,
+    max_per_profession: int = 20,
     max_age_days: int = 30,
     stats: Optional[CrawlStats] = None,
 ) -> List[str]:
@@ -923,6 +1007,7 @@ def crawl_gemini_google_search_saopaulo(
 
             inserted_ids.extend(_ingest_search_items(
                 db, items, f"Gemini GoogleSearch {slug}", stats, max_per_profession, max_age_days,
+                allow_undated=True,
             ))
         planned = [city for group in groups for city in group]
         stats.coverage_by_category[slug] = {
@@ -955,7 +1040,13 @@ def crawl_google_news_rss_saopaulo(
         f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_queries[0]})',
         f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_queries[1]})',
         f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_queries[1]})',
+        # Public Facebook posts via the same free RSS search.
+        *_facebook_search_queries(city_queries[0]),
+        *_facebook_search_queries(city_queries[1])[:2],
     ]
+    # `when:` bounds the RSS window, which is the source-indicated freshness
+    # that lets undated items through at lower confidence.
+    queries = [f"{query} when:{max_age_days}d" for query in queries]
     cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
 
     for q in queries:
@@ -973,20 +1064,22 @@ def crawl_google_news_rss_saopaulo(
 
         items = root.findall(".//item")
         stats.fetched += len(items)
-        stats.not_evaluated += max(0, len(items) - 10)
-        for item in items[:10]:
+        stats.not_evaluated += max(0, len(items) - 20)
+        for item in items[:20]:
             title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
             link = (item.findtext("link", default="") or "").strip()
             desc = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", default=""))).strip()
             pub_date = item.findtext("pubDate", default="")
+            published = None
             try:
-                published = email.utils.parsedate_to_datetime(pub_date)
-                if not cutoff_ts <= published.timestamp() <= datetime.now(timezone.utc).timestamp():
-                    stats.reject("stale_or_undated")
-                    continue
+                parsed = email.utils.parsedate_to_datetime(pub_date)
+                if parsed is not None:
+                    if not cutoff_ts <= parsed.timestamp() <= datetime.now(timezone.utc).timestamp():
+                        stats.reject("stale_or_undated")
+                        continue
+                    published = parsed
             except (TypeError, ValueError, OverflowError):
-                stats.reject("stale_or_undated")
-                continue
+                published = None  # undated: kept, cleaner caps confidence
             if not title or not link:
                 stats.reject("missing_title_or_url")
                 continue
@@ -1001,7 +1094,7 @@ def crawl_google_news_rss_saopaulo(
                 author_name="Cliente SP",
                 author_url=link[:300],
                 language="pt",
-                post_date=published.strftime("%Y-%m-%d"),
+                post_date=published.strftime("%Y-%m-%d") if published else "",
             )
             raw_id = _ingest_candidate(db, post, stats)
             if raw_id:
@@ -1387,7 +1480,7 @@ def _run_gemini_search_prompt(
 def crawl_threads_saopaulo(
     db: Database,
     max_age_days: int = 14,
-    max_results_per_query: int = 10,
+    max_results_per_query: int = 20,
     stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
@@ -1423,6 +1516,7 @@ def crawl_threads_saopaulo(
             inserted_ids.extend(_ingest_search_items(
                 db, items, f"Threads SP ({backend_label})", stats,
                 max_results_per_query, max_age_days, threads_only=True,
+                allow_undated=True,
             ))
         return inserted_ids
 
@@ -1487,6 +1581,7 @@ def crawl_threads_saopaulo(
         inserted_ids.extend(_ingest_search_items(
             db, items, "Threads SP (Gemini)", stats,
             max_results_per_query, max_age_days, threads_only=True,
+            allow_undated=True,
         ))
 
     return inserted_ids
