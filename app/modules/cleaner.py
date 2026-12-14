@@ -21,7 +21,7 @@ CLEANER_SYSTEM_PROMPT = f"""Você é um agente de IA da ServiceApp que transform
 
 Regras rigorosas:
 1. Retorne APENAS JSON válido seguindo exatamente o schema.
-2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "limpeza", "pintura_reforma", "automotivo", "mudancas_frete", "tecnologia_eletro", "jardim_pets", "eventos_pessoal", "outro".
+2. Categorias permitidas em service_category: "encanador", "eletricista", "ar_condicionado", "chaveiro", "marido_de_aluguel", "limpeza", "pintura_reforma", "automotivo", "mudancas_frete", "tecnologia_eletro", "jardim_pets", "eventos_pessoal", "marceneiro", "vidraceiro", "serralheiro", "telhadista", "impermeabilizacao", "assistencia_tecnica", "piscineiro", "dedetizacao", "cuidador", "beleza", "saude_terapias", "aulas", "foto_video", "eventos_festas", "seguranca", "informatica", "pets", "costura", "outro".
 3. Se o post for propaganda de alguém OFERECENDO serviço (ex: "faço serviços", "promoção", "orçamento grátis"), marque is_spam=true e is_buy_intent=false.
 4. Estime estimated_value_brl em Reais (BRL) de forma realista para {ACTIVE_REGION.main_city}. Se o autor mencionar um valor explícito (ex: "pago R$ 40"), use esse valor.
 5. Extraia o bairro de {ACTIVE_REGION.main_city} em neighborhood se estiver no texto (ex: {", ".join(list(REGION_NEIGHBORHOODS)[:10])}, etc.).
