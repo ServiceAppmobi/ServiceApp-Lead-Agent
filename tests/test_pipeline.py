@@ -4,7 +4,7 @@ import os
 import tempfile
 
 from app.database import Database
-from app.modules.crawler import seed_sao_paulo_providers
+from app.modules.crawler import _facebook_search_queries, seed_sao_paulo_providers
 from app.modules.matcher import match_providers_for_lead
 from app.pipeline import run_followup_sequence, run_full_cycle
 
@@ -686,7 +686,7 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
         stats = CrawlStats()
         inserted = crawl_public_web_requests(db, stats=stats)
         # One query per profession plus the site:facebook.com queries.
-        assert len(calls) == len(PROFESSIONS) + 4
+        assert len(calls) == len(PROFESSIONS) + len(_facebook_search_queries("x"))
         assert sum("site:facebook.com" in call for call in calls) == 4
         # "2 days ago" is a usable relative date, so both genuine requests pass.
         assert len(inserted) == 2

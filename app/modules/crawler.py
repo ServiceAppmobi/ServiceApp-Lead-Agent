@@ -468,17 +468,20 @@ def _exact_search_date(value: str) -> str:
 
 def _facebook_search_queries(city_query: str) -> List[str]:
     """site:facebook.com queries for public group/page posts, run through the
-    existing search backends (Brave/Serper) and Google News RSS."""
-    return [
-        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "alguém indica") '
-        f'(eletricista OR encanador OR chaveiro OR "ar condicionado") ({city_query})',
-        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "alguém indica") '
-        f'(diarista OR faxineira OR pintor OR pedreiro OR "marido de aluguel") ({city_query})',
-        f'site:facebook.com ("preciso" OR "procuro" OR "indicação" OR "urgente") '
-        f'(mecânico OR frete OR mudança OR carreto OR veterinário) ({city_query})',
-        f'site:facebook.com ("preciso de" OR "procuro" OR "quem indica" OR "urgente hoje") '
-        f'(jardineiro OR "conserto de celular" OR dedetização OR montador) ({city_query})',
+    existing search backends (Brave/Serper) and Google News RSS. One query
+    per service cluster so every category in PROFESSIONS is covered."""
+    intent = '("preciso de" OR "procuro" OR "quem indica" OR "alguém indica")'
+    clusters = [
+        '(eletricista OR encanador OR chaveiro OR "ar condicionado" OR dedetização)',
+        '(diarista OR faxineira OR pintor OR pedreiro OR "marido de aluguel" OR marceneiro)',
+        '(mecânico OR frete OR mudança OR carreto OR veterinário OR "banho e tosa")',
+        '(jardineiro OR "conserto de celular" OR montador OR vidraceiro OR serralheiro)',
+        '(telhadista OR impermeabilização OR piscineiro OR "assistência técnica" OR gesseiro)',
+        '("cuidador de idosos" OR babá OR manicure OR cabeleireiro OR massagista)',
+        '(fotógrafo OR buffet OR "decoração de festa" OR churrasqueiro OR "aula particular")',
+        '("instalação de câmeras" OR "técnico de informática" OR costureira OR fisioterapeuta)',
     ]
+    return [f"site:facebook.com {intent} {cluster} ({city_query})" for cluster in clusters]
 
 
 def crawl_public_web_requests(
@@ -1114,6 +1117,14 @@ def crawl_google_news_rss_saopaulo(
         f'(eletricista OR encanador OR diarista OR chaveiro) ({city_queries[0]})',
         f'("quem indica" OR "alguém indica" OR "preciso contratar" OR "procuro") '
         f'(pintor OR pedreiro OR "ar condicionado" OR mecânico) ({city_queries[1]})',
+        f'("preciso de" OR "quem indica" OR "alguém indica") '
+        f'(marceneiro OR vidraceiro OR serralheiro OR telhadista OR dedetização) ({city_queries[0]})',
+        f'("preciso de" OR "quem indica" OR "alguém indica") '
+        f'("cuidador de idosos" OR babá OR manicure OR cabeleireiro OR fotógrafo) ({city_queries[1]})',
+        f'("preciso de" OR "quem indica" OR "alguém indica") '
+        f'(buffet OR churrasqueiro OR "aula particular" OR fisioterapeuta OR costureira) ({city_queries[0]})',
+        f'("preciso de" OR "quem indica" OR "alguém indica") '
+        f'("assistência técnica" OR piscineiro OR impermeabilização OR "instalação de câmeras") ({city_queries[1]})',
         # Public Facebook posts via the same free RSS search.
         *_facebook_search_queries(city_queries[0]),
         *_facebook_search_queries(city_queries[1])[:2],
