@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import httpx
 
-from app.config import ACTIVE_REGION, PROFESSIONS, settings
+from app.config import ACTIVE_REGION, LEAD_EMAIL_FROM, PROFESSIONS, settings
 from app.database import Database, utc_now_iso
 from app.modules.email_verification import pre_send_check, record_suppression
 from app.modules.payments import create_stripe_checkout_session, format_currency_amount
@@ -638,7 +638,9 @@ def send_lead_email(
         try:
             delivery_mode, provider_message_id = _dispatch_email_with_id(
                 provider["email"], subject, html_body,
-                from_address=settings.lead_email_from,
+                # Wymuszone w kodzie: sekret LEAD_EMAIL_FROM nie może
+                # zmienić nadawcy ofert (zawsze new.lead@serviceapp.mobi).
+                from_address=LEAD_EMAIL_FROM,
             )
         except RuntimeError as exc:
             # Resend odrzucił adres odbiorcy (nieprawidłowy / suppressed):

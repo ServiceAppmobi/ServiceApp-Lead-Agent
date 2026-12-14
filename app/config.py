@@ -560,12 +560,33 @@ def _env_bool(name: str, default: bool) -> bool:
 # więc np. sekret ustawiony na 50 i tak daje skuteczny limit 20.
 MAX_DAILY_EMAILS_HARD_CAP = 20
 
+# Nadawca ofert nowych leadów jest wymuszony w kodzie. Sekret/env
+# LEAD_EMAIL_FROM jest celowo IGNOROWANY: w przebiegach 14.12.2026 oferty
+# wychodziły jako office@serviceapp.mobi, bo workflow w ogóle nie przekazywał
+# LEAD_EMAIL_FROM, a ustawiony sekret mógł nadpisać domyślną wartość.
+# Raporty do Pawła nadal idą z email_from (office@serviceapp.mobi).
+LEAD_EMAIL_FROM = "ServiceApp <new.lead@serviceapp.mobi>"
+
+
+def _lead_email_from() -> str:
+    configured = os.getenv("LEAD_EMAIL_FROM", "").strip()
+    if configured and configured != LEAD_EMAIL_FROM:
+        print(
+            "[config] LEAD_EMAIL_FROM env/secret ignored; lead offers always "
+            f"sent from {LEAD_EMAIL_FROM}"
+        )
+    return LEAD_EMAIL_FROM
+
 
 def _max_daily_emails() -> int:
-    return min(
-        int(os.getenv("MAX_DAILY_EMAILS", str(MAX_DAILY_EMAILS_HARD_CAP))),
-        MAX_DAILY_EMAILS_HARD_CAP,
-    )
+    # Sekret MAX_DAILY_EMAILS=50 (albo domyślne '50' w workflow) NIE podnosi
+    # limitu: skuteczny limit to zawsze co najwyżej 20/dzień/region.
+    # Wartość z env może limit tylko obniżyć; błędna wartość daje 20.
+    try:
+        configured = int(os.getenv("MAX_DAILY_EMAILS", str(MAX_DAILY_EMAILS_HARD_CAP)))
+    except (TypeError, ValueError):
+        configured = MAX_DAILY_EMAILS_HARD_CAP
+    return max(0, min(configured, MAX_DAILY_EMAILS_HARD_CAP))
 
 
 @dataclass
@@ -605,12 +626,9 @@ class Settings:
     email_from: str = os.getenv(
         "EMAIL_FROM", "ServiceApp <office@serviceapp.mobi>"
     )
-    # Oferty nowych leadów do usługodawców wysyłamy z dedykowanego adresu;
-    # raporty do Pawła zostają na email_from. Sekret LEAD_EMAIL_FROM w repo
-    # może nadpisać domyślną wartość.
-    lead_email_from: str = os.getenv(
-        "LEAD_EMAIL_FROM", "ServiceApp <new.lead@serviceapp.mobi>"
-    )
+    # Oferty nowych leadów: zawsze LEAD_EMAIL_FROM (wymuszone, patrz wyżej);
+    # raporty do Pawła zostają na email_from.
+    lead_email_from: str = _lead_email_from()
     # Weryfikacja adresów przed wysyłką (ochrona jakości domeny):
     # składnia + MX (DNS-over-HTTPS) + SMTP probe (RCPT TO, bez wysyłki),
     # suppression list i pauzy po soft bounce'ach w bazie SQLite.
@@ -674,9 +692,13 @@ class Settings:
 
     def __post_init__(self) -> None:
         # Twardy cap także przy bezpośrednim Settings(max_daily_emails=...).
-        self.max_daily_emails = min(
-            int(self.max_daily_emails), MAX_DAILY_EMAILS_HARD_CAP
-        )
+        try:
+            configured = int(self.max_daily_emails)
+        except (TypeError, ValueError):
+            configured = MAX_DAILY_EMAILS_HARD_CAP
+        self.max_daily_emails = max(0, min(configured, MAX_DAILY_EMAILS_HARD_CAP))
+        # Nadawca ofert wymuszony także przy Settings(lead_email_from=...).
+        self.lead_email_from = LEAD_EMAIL_FROM
 
 
 settings = Settings()

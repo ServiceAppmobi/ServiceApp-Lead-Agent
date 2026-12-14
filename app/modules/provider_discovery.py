@@ -72,6 +72,23 @@ def fetch_public_email_from_website(website_url: str, timeout: float = 5.0) -> O
     return None
 
 
+# Circuit breaker dla płatnych backendów wyszukiwania (Brave/Serper).
+# 14.12.2026 Serper zwracał HTTP 400 (brak kredytów) na KAŻDE zapytanie,
+# a mimo to kod próbował dalej i nigdy nie spadał do darmowego DuckDuckGo
+# w crawlerze leadów. Po błędzie auth/kredytów/limitu backend jest wyłączany
+# do końca procesu (jeden przebieg crona), a wywołujący przechodzą na DDG.
+SEARCH_BACKEND_FATAL_STATUSES = frozenset({400, 401, 402, 403, 429})
+_DISABLED_SEARCH_BACKENDS: set = set()
+
+
+def search_backend_disabled(name: str) -> bool:
+    return name in _DISABLED_SEARCH_BACKENDS
+
+
+def disable_search_backend(name: str) -> None:
+    _DISABLED_SEARCH_BACKENDS.add(name)
+
+
 def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """
     100% darmowe wyszukiwanie publicznych wyników bez płatnych API (DuckDuckGo HTML endpoint).
@@ -104,7 +121,7 @@ def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
         title = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
         snippet = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_snippet)).strip()
         if url.startswith("http"):
-            results.append({"url": url, "title": title, "snippet": snippet})
+            results.append({"url": url, "title": title, "snippet": snippet, "post_date": ""})
         if len(results) >= max_results:
             break
     return results
@@ -354,8 +371,13 @@ def verify_email_mx(email: str) -> bool:
 
 
 def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str]]:
-    """One bounded web search: Brave, else Serper, else free DuckDuckGo."""
-    if settings.brave_search_api_key:
+    """One bounded web search: Brave, else Serper, else free DuckDuckGo.
+
+    A dead paid backend (e.g. Serper 400 = no credits) is circuit-broken
+    for the rest of the run and the search falls back to free DuckDuckGo;
+    personal provider mailboxes are kept (see IGNORED_EMAIL_DOMAINS).
+    """
+    if settings.brave_search_api_key and not search_backend_disabled("Brave"):
         try:
             resp = httpx.get(
                 "https://api.search.brave.com/res/v1/web/search",
@@ -366,6 +388,8 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
                 },
                 timeout=10.0,
             )
+            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+                disable_search_backend("Brave")
             if resp.status_code == 200:
                 return [
                     {
@@ -378,7 +402,7 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
                 ]
         except Exception:
             pass
-    if settings.serper_api_key:
+    if settings.serper_api_key and not search_backend_disabled("Serper"):
         try:
             resp = httpx.post(
                 "https://google.serper.dev/search",
@@ -386,6 +410,8 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
                 json={"q": query, "gl": "br", "hl": "pt-br", "num": max_results},
                 timeout=10.0,
             )
+            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+                disable_search_backend("Serper")
             if resp.status_code == 200:
                 return [
                     {
