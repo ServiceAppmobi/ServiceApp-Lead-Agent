@@ -26,7 +26,12 @@ from app.config import (
 )
 from app.database import Database, utc_now_iso
 from app.models import RawPostIn
-from app.modules.provider_discovery import _ddg_html_search
+from app.modules.provider_discovery import (
+    SEARCH_BACKEND_FATAL_STATUSES,
+    _ddg_html_search,
+    disable_search_backend,
+    search_backend_disabled,
+)
 from data.sp_seed_data import SAO_PAULO_DEMO_POSTS, SAO_PAULO_SEED_PROVIDERS
 
 
@@ -166,10 +171,17 @@ _REDDIT_GLOBAL_QUERIES = tuple(
 
 _REDDIT_PULLPUSH_QUERIES = (
     (ACTIVE_REGION.main_subreddit, "indica"),
+    (ACTIVE_REGION.main_subreddit, "quem indica"),
+    (ACTIVE_REGION.main_subreddit, "preciso"),
     (ACTIVE_REGION.main_subreddit, "eletricista"),
     (ACTIVE_REGION.main_subreddit, "encanador"),
     (ACTIVE_REGION.main_subreddit, "diarista"),
+    (ACTIVE_REGION.main_subreddit, "chaveiro"),
+    (ACTIVE_REGION.main_subreddit, "ar condicionado"),
+    (ACTIVE_REGION.main_subreddit, "pintor"),
+    (ACTIVE_REGION.main_subreddit, "pedreiro"),
     ("brasil", ACTIVE_REGION.main_city),
+    ("AskBrazil", ACTIVE_REGION.main_city),
     ("expats", ACTIVE_REGION.main_city),
 )
 
@@ -272,6 +284,8 @@ def _search_brave_web(
     if not settings.brave_search_api_key:
         stats.error("Brave: missing API key")
         return []
+    if search_backend_disabled("Brave"):
+        return []
     stats.requests += 1
     try:
         resp = httpx.get(
@@ -289,6 +303,12 @@ def _search_brave_web(
             timeout=10.0,
         )
         if not stats.http(resp, "Brave"):
+            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+                disable_search_backend("Brave")
+                stats.error(
+                    "Brave disabled for this run (check BRAVE_SEARCH_API_KEY "
+                    "credits/quota); falling back to free DuckDuckGo/Gemini"
+                )
             return []
         results = resp.json().get("web", {}).get("results", [])
         hits: List[Dict[str, str]] = []
@@ -317,6 +337,8 @@ def _search_serper_web(
     if not settings.serper_api_key:
         stats.error("Serper: missing API key")
         return []
+    if search_backend_disabled("Serper"):
+        return []
     stats.requests += 1
     try:
         resp = httpx.post(
@@ -335,6 +357,13 @@ def _search_serper_web(
             timeout=10.0,
         )
         if not stats.http(resp, "Serper"):
+            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+                disable_search_backend("Serper")
+                stats.error(
+                    "Serper disabled for this run (HTTP "
+                    f"{resp.status_code}: check SERPER_API_KEY credits); "
+                    "falling back to free DuckDuckGo/Gemini"
+                )
             return []
         results = resp.json().get("organic", [])
         hits: List[Dict[str, str]] = []
@@ -353,6 +382,43 @@ def _search_serper_web(
     except (httpx.HTTPError, ValueError) as exc:
         stats.error(f"Serper: {type(exc).__name__}: {exc}")
         return []
+
+
+def _search_web_with_ddg_fallback(
+    query: str, max_results: int = 10, stats: Optional[CrawlStats] = None,
+    freshness: str = "pm", tbs: str = "qdr:m",
+) -> tuple[List[Dict[str, str]], str, bool]:
+    """Paid web search with a free DuckDuckGo fallback.
+
+    Returns (hits, backend_label, paid_backend_failed). The fallback fires
+    when no paid key is configured OR the configured backend failed/was
+    circuit-broken (e.g. Serper HTTP 400, no credits) — previously a dead
+    Serper key silently zeroed public-web, free-web and Threads search,
+    because DuckDuckGo/Gemini were only used when NO key was present.
+    A paid backend that answered successfully with zero hits does not
+    trigger the fallback (avoids hammering DuckDuckGo every query).
+    """
+    stats = stats or CrawlStats()
+    paid_failed = False
+    if settings.brave_search_api_key and not search_backend_disabled("Brave"):
+        hits = _search_brave_web(query, max_results=max_results, freshness=freshness, stats=stats)
+        if hits or not search_backend_disabled("Brave"):
+            return hits, "Brave", False
+        paid_failed = True
+    elif settings.serper_api_key and not search_backend_disabled("Serper"):
+        hits = _search_serper_web(query, max_results=max_results, tbs=tbs, stats=stats)
+        if hits or not search_backend_disabled("Serper"):
+            return hits, "Serper", False
+        paid_failed = True
+    elif settings.brave_search_api_key or settings.serper_api_key:
+        paid_failed = True  # configured but circuit-broken earlier this run
+    stats.requests += 1
+    # DuckDuckGo does not understand Google's after: operator.
+    ddg_query = re.sub(r"\s*after:\d{4}-\d{2}-\d{2}\b", "", query)
+    hits = _ddg_html_search(ddg_query, max_results=max_results)
+    if not hits:
+        stats.error("DuckDuckGo free web: no results (or blocked)")
+    return hits, "DuckDuckGo", paid_failed
 
 
 def _exact_search_date(value: str) -> str:
@@ -428,9 +494,8 @@ def crawl_public_web_requests(
     dropped."""
     stats = stats or CrawlStats()
     inserted_ids: List[str] = []
-    if not settings.brave_search_api_key and not settings.serper_api_key:
-        stats.error("Public web search: configure BRAVE_SEARCH_API_KEY or SERPER_API_KEY")
-        return inserted_ids
+    # No paid key (or a dead one, e.g. Serper without credits) no longer
+    # disables this source: _search_web_with_ddg_fallback uses DuckDuckGo.
 
     groups = _rotating_city_groups()
     stats.planned_cities.extend(city for group in groups for city in group)
@@ -453,16 +518,10 @@ def crawl_public_web_requests(
 
     for slug, query in planned_queries:
         stats.queries.append(query)
-        if settings.brave_search_api_key:
-            hits = _search_brave_web(
-                query, max_results=max_results_per_query, freshness=freshness, stats=stats,
-            )
-            backend = "Brave"
-        else:
-            hits = _search_serper_web(
-                query, max_results=max_results_per_query, tbs=tbs, stats=stats,
-            )
-            backend = "Serper"
+        hits, backend, _paid_failed = _search_web_with_ddg_fallback(
+            query, max_results=max_results_per_query, stats=stats,
+            freshness=freshness, tbs=tbs,
+        )
 
         items = []
         for hit in hits:
@@ -499,6 +558,11 @@ def _get_reddit_oauth_token(stats: Optional[CrawlStats] = None) -> str:
             timeout=8.0,
         )
         if not stats.http(resp, "Reddit OAuth"):
+            stats.error(
+                "Reddit OAuth failed: check that REDDIT_CLIENT_ID/SECRET are a "
+                "confidential (web app) client with approved API access, or "
+                "remove both secrets; PullPush fallback will be used"
+            )
             return ""
         return str(resp.json().get("access_token") or "").strip()
     except (httpx.HTTPError, ValueError) as exc:
@@ -670,7 +734,9 @@ def crawl_public_reddit_saopaulo(
             stats.error(f"Reddit: {type(exc).__name__}: {exc}")
             continue
 
-    if not token and blocked_count > 0 and direct_fetched == 0:
+    # PullPush fallback whenever direct Reddit yielded nothing — including
+    # OAuth 403 (token == "") and public-JSON blocks from Actions IPs.
+    if not token and direct_fetched == 0:
         for sub, term in _REDDIT_PULLPUSH_QUERIES:
             stats.requests += 1
             try:
@@ -682,7 +748,7 @@ def crawl_public_reddit_saopaulo(
                         "after": int(cutoff_ts),
                         "sort": "desc",
                         "sort_type": "created_utc",
-                        "size": 30,
+                        "size": 50,
                     },
                     headers={"User-Agent": ua},
                     timeout=8.0,
@@ -724,12 +790,9 @@ def crawl_free_web_saopaulo(
     )
     for slug, query in planned:
         stats.queries.append(query)
-        if settings.brave_search_api_key:
-            hits = _search_brave_web(query, max_results=max_per_profession, stats=stats)
-        elif settings.serper_api_key:
-            hits = _search_serper_web(query, max_results=max_per_profession, stats=stats)
-        else:
-            hits = _ddg_html_search(query, max_results=max_per_profession)
+        hits, _backend, _paid_failed = _search_web_with_ddg_fallback(
+            query, max_results=max_per_profession, stats=stats,
+        )
         stats.fetched += len(hits)
         for hit in hits:
             full_text = f"{hit['title']}. {hit['snippet']}".strip()
@@ -1047,6 +1110,10 @@ def crawl_google_news_rss_saopaulo(
         f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_queries[0]})',
         f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_queries[1]})',
         f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_queries[1]})',
+        f'("quem indica" OR "alguém indica" OR "preciso contratar" OR "procuro") '
+        f'(eletricista OR encanador OR diarista OR chaveiro) ({city_queries[0]})',
+        f'("quem indica" OR "alguém indica" OR "preciso contratar" OR "procuro") '
+        f'(pintor OR pedreiro OR "ar condicionado" OR mecânico) ({city_queries[1]})',
         # Public Facebook posts via the same free RSS search.
         *_facebook_search_queries(city_queries[0]),
         *_facebook_search_queries(city_queries[1])[:2],
@@ -1485,34 +1552,41 @@ def crawl_threads_saopaulo(
     groups = _rotating_city_groups()
     stats.planned_cities.extend(city for group in groups for city in group)
 
-    if settings.brave_search_api_key or settings.serper_api_key:
-        backend_label = "Brave" if settings.brave_search_api_key else "Serper"
-        freshness = "pw" if max_age_days <= 7 else "pm"
-        tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
-        for q in _threads_queries_for_area():
-            _record_search_queries([q], stats)
-            hits = (
-                _search_brave_web(q, max_results=max_results_per_query, freshness=freshness, stats=stats)
-                if settings.brave_search_api_key
-                else _search_serper_web(q, max_results=max_results_per_query, tbs=tbs, stats=stats)
-            )
-            items = [
-                {
-                    **hit, "author_url": hit.get("url") or "",
-                    "author_name": _extract_threads_author(hit.get("url") or ""),
-                    "text": f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ").strip(),
-                }
-                for hit in hits
-            ]
-            inserted_ids.extend(_ingest_search_items(
-                db, items, f"Threads {ACTIVE_REGION.abbreviation} ({backend_label})", stats,
-                max_results_per_query, max_age_days, threads_only=True,
-                allow_undated=True,
-            ))
+    # Brave/Serper when healthy, free DuckDuckGo when the paid backend is
+    # missing/dead (Serper 400 = no credits), Gemini below as last resort.
+    # Previously a configured-but-dead Serper key returned here with zero
+    # hits and Gemini was never tried.
+    freshness = "pw" if max_age_days <= 7 else "pm"
+    tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
+    search_hits_total = 0
+    paid_failed = False
+    for q in _threads_queries_for_area():
+        _record_search_queries([q], stats)
+        hits, backend_label, failed = _search_web_with_ddg_fallback(
+            q, max_results=max_results_per_query, stats=stats,
+            freshness=freshness, tbs=tbs,
+        )
+        paid_failed = paid_failed or failed
+        search_hits_total += len(hits)
+        items = [
+            {
+                **hit, "author_url": hit.get("url") or "",
+                "author_name": _extract_threads_author(hit.get("url") or ""),
+                "text": f"{hit.get('title') or ''}. {hit.get('snippet') or ''}".strip(". ").strip(),
+            }
+            for hit in hits
+        ]
+        inserted_ids.extend(_ingest_search_items(
+            db, items, f"Threads {ACTIVE_REGION.abbreviation} ({backend_label})", stats,
+            max_results_per_query, max_age_days, threads_only=True,
+            allow_undated=True,
+        ))
+    if inserted_ids or search_hits_total or not paid_failed:
         return inserted_ids
+    # Paid backend dead AND DuckDuckGo found nothing: try Gemini below.
 
     if not settings.gemini_api_key:
-        stats.error("Threads: no Gemini, Brave or Serper API key")
+        stats.error("Threads: no Gemini API key and web search returned nothing")
         return inserted_ids
 
     now_utc = datetime.now(timezone.utc)
