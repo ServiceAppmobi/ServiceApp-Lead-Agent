@@ -857,6 +857,13 @@ class Settings:
     enforce_send_hours: bool = _env_bool("ENFORCE_SEND_HOURS", False)
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+    # Cheap Chinese text AI for public/non-personal classification (default
+    # when a key is present, Gemini fallback). Gemini stays for
+    # Google-Search-grounded discovery. See app/ai_provider.py.
+    qwen_api_key: str = os.getenv("QWEN_API_KEY", "").strip()
+    qwen_model: str = os.getenv("QWEN_MODEL", "qwen-flash").strip()
+    deepseek_api_key: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    deepseek_model: str = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
     # Wysyłka maili: resend (masz już podpięty) | outlook_smtp (Twoja skrzynka Outlook)
     email_provider: str = os.getenv("EMAIL_PROVIDER", "resend").strip().lower()
     resend_api_key: str = os.getenv("RESEND_API_KEY", "").strip()

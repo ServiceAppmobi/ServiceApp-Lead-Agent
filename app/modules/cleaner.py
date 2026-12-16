@@ -14,6 +14,7 @@ from app.config import (
     matches_service_keyword,
     settings,
 )
+from app.ai_provider import chinese_chat_json, chinese_provider
 from app.database import Database, utc_now_iso
 from app.models import CleanedLeadSchema
 
@@ -38,6 +39,28 @@ def _resolve_coordinates(neighborhood: str, city: str = "") -> Tuple[float, floa
             if name.lower() in low or low in name.lower():
                 return coords
     return REGION_CITIES.get(city, REGION_NEIGHBORHOODS["Centro"])
+
+
+def _clean_with_ai(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Optional[str]]:
+    """Chinese text AI first (public post classification, sanitized),
+    Gemini fallback, then heuristic in the caller."""
+    if chinese_provider():
+        schema = json.dumps(CleanedLeadSchema.model_json_schema())
+        text, engine, error = chinese_chat_json(
+            CLEANER_SYSTEM_PROMPT + f"\nSchema JSON: {schema}",
+            f'Postagem: "{raw_text}"',
+        )
+        if text:
+            try:
+                return CleanedLeadSchema.model_validate_json(text), engine, None
+            except Exception as exc:
+                error = f"{engine} invalid JSON: {exc}"
+        # fall through to Gemini
+        cleaned, gem_engine, gem_error = _clean_with_gemini(raw_text)
+        if cleaned is not None:
+            return cleaned, gem_engine, None
+        return None, "heuristic_fallback", error or gem_error
+    return _clean_with_gemini(raw_text)
 
 
 def _clean_with_gemini(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Optional[str]]:
@@ -87,13 +110,14 @@ def _clean_with_gemini(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str,
 
 def test_clean_single_text(raw_text: str, hint_language: str = "pt") -> Dict[str, Any]:
     """Funkcja diagnostyczna do testowania samego modułu Cleaner AI (Gemini vs fallback)."""
-    cleaned, engine, error = _clean_with_gemini(raw_text)
+    cleaned, engine, error = _clean_with_ai(raw_text)
     if cleaned is None:
         cleaned = _clean_with_heuristic(raw_text, hint_language)
     return {
         "engine": engine,
         "model": settings.gemini_model,
         "gemini_key_configured": bool(settings.gemini_api_key),
+        "chinese_provider": (chinese_provider() or [None])[0],
         "error": error,
         "result": cleaned.model_dump(),
     }
@@ -244,7 +268,7 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
         cleaning_text = post["text"]
         if context_city:
             cleaning_text += f"\nContexto de localização verificado da postagem: {context_city}."
-        cleaned, engine, _err = _clean_with_gemini(cleaning_text)
+        cleaned, engine, _err = _clean_with_ai(cleaning_text)
         if cleaned is None:
             cleaned = _clean_with_heuristic(cleaning_text, post.get("language", "pt"))
             engine = "heuristic_fallback"
