@@ -122,3 +122,17 @@ w `.env.example`.
 - The GitHub Actions -> application lead-sync endpoint separately requires `CRON_SYNC_TOKEN` in both GitHub Actions secrets and the AWS environment. If it is missing, sync fails closed with HTTP 503.
 - Keep the Twilio webhook and Stripe webhook as their own signature-verified public entry points. The Facebook POST receiver is admin-protected until a proper Meta signature-validation implementation is added.
 - Never put either token in source control, Docker build context, URLs, or chat messages.
+
+## AI provider policy (cost reduction, 2026-12-16)
+
+- **Chinese text AI (Qwen Singapore / DeepSeek)** is the default for
+  classification of public posts (`app/modules/cleaner.py`) when
+  `QWEN_API_KEY` or `DEEPSEEK_API_KEY` is set. E-mails and phone numbers
+  are stripped from the prompt before sending. Fallback: Gemini, then
+  the local heuristic.
+- **Gemini stays** for Google-Search-grounded lead/provider discovery
+  (Qwen/DeepSeek have no equivalent grounding) and as classification
+  fallback.
+- Set `AI_TEXT_PROVIDER=gemini` to disable the Chinese provider.
+- GitHub Actions secrets to add: `QWEN_API_KEY` (preferred) and/or
+  `DEEPSEEK_API_KEY`; the workflow must pass them as env vars.
