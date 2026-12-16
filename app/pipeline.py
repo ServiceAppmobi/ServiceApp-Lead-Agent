@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 from typing import Any, Dict, List
 
-from app.config import ACTIVE_REGION, settings
+from app.config import ACTIVE_REGION, MAX_DAILY_EMAILS_HARD_CAP, settings
+from app.modules.area_expansion import apply_ring, expansion_rings, restore_base_area
 from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
@@ -30,7 +31,7 @@ from app.modules.twilio_notifier import send_twilio_alert
 from app.modules.verifier import verify_lead, verify_provider_can_receive
 
 
-def run_full_cycle(
+def _run_cycle_once(
     db: Database,
     load_demo: bool = False,
     crawl_reddit: bool = False,
@@ -231,6 +232,68 @@ def run_full_cycle(
     summary["crawl_diagnostics"] = {
         source: asdict(stats) for source, stats in source_stats.items()
     }
+    return summary
+
+
+def _emails_sent_last_24h(db: Database) -> int:
+    day_ago = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    row = db.fetch_one(
+        "SELECT COUNT(*) as cnt FROM sent_emails WHERE sent_at >= ?", (day_ago,)
+    )
+    return int(row["cnt"]) if row else 0
+
+
+def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
+    """Cykl z automatycznym rozszerzaniem obszaru (reguła Pawła 17.12.2026).
+
+    Start: bazowy obszar regionu (+50 km). Jeżeli po cyklu dzienny limit
+    wysyłki (20/dzień/region, twardy cap) nie jest jeszcze wykorzystany
+    i włączone jest wyszukiwanie leadów, obszar rośnie pierścień po
+    pierścieniu (+100 km, +200 km, stan, Brazylia) i cykl powtarza się,
+    aż limit zostanie osiągnięty albo skończą się pierścienie. Limit
+    egzekwuje verifier, więc nigdy nie jest przekraczany; duplikaty
+    odsiewa ingest/verifier, usługodawcy szukani są przy leadzie.
+    Każdy krok jest logowany w summary["area_expansion"].
+    """
+    daily_limit = min(settings.max_daily_emails, MAX_DAILY_EMAILS_HARD_CAP)
+    searching = any(kwargs.get(flag) for flag in (
+        "crawl_reddit", "crawl_free_web", "crawl_gemini_search",
+        "crawl_google_news_rss", "crawl_bluesky", "crawl_threads",
+        "crawl_public_web",
+    ))
+    base_snapshot = dict(ACTIVE_REGION.cities)
+    steps: List[Dict[str, Any]] = []
+    summary: Dict[str, Any] = {}
+    try:
+        rings: List[Any] = [None] + (expansion_rings() if searching else [])
+        for ring in rings:
+            added: List[str] = []
+            if ring is not None:
+                if _emails_sent_last_24h(db) >= daily_limit:
+                    break
+                added = apply_ring(ring)
+                print(
+                    f"[area-expansion] limit dzienny niewykorzystany "
+                    f"({_emails_sent_last_24h(db)}/{daily_limit}); "
+                    f"rozszerzam obszar: {ring.label} (+{len(added)} miast)"
+                )
+            summary = _run_cycle_once(db, **kwargs)
+            sent_total = _emails_sent_last_24h(db)
+            step = {
+                "area": ACTIVE_REGION.label if ring is None else ring.label,
+                "radius_km": 50.0 if ring is None else ring.radius_km,
+                "cities_added": added,
+                "emails_sent_last_24h": sent_total,
+                "daily_limit": daily_limit,
+                "remaining": max(0, daily_limit - sent_total),
+            }
+            steps.append(step)
+            print(f"[area-expansion] {step}")
+            if sent_total >= daily_limit:
+                break
+    finally:
+        restore_base_area(base_snapshot)
+    summary["area_expansion"] = steps
     return summary
 
 
