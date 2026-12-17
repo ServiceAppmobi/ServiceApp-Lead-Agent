@@ -257,12 +257,22 @@ def _clean_with_heuristic(raw_text: str, hint_language: str = "pt") -> CleanedLe
     )
 
 
-def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
+def clean_unprocessed_posts(db: Database, limit: int = 60, deadline: float | None = None) -> List[Dict[str, Any]]:
     """Przetwarza wszystkie nowe wpisy z raw_posts przez Gemini AI (lub fallback) i zapisuje do leads."""
-    raw_posts = db.fetch_all("SELECT * FROM raw_posts WHERE processed = 0 ORDER BY found_at ASC")
+    # Newest first, capped: an unbounded backlog classified one-by-one
+    # (15-30s AI call each) starved sending in runs 90/91.
+    raw_posts = db.fetch_all(
+        "SELECT * FROM raw_posts WHERE processed = 0 ORDER BY found_at DESC LIMIT ?",
+        (max(1, int(limit)),),
+    )
     created_leads: List[Dict[str, Any]] = []
 
+    import time as _time
+    _ai_failures = 0
     for post in raw_posts:
+        if deadline is not None and _time.monotonic() > deadline:
+            print("[cleaner] time budget reached; remaining posts next run")
+            break
         context_city = (
             find_service_area_city(post.get("location_city") or "")
             if post.get("location_evidence") else ""
@@ -270,7 +280,11 @@ def clean_unprocessed_posts(db: Database) -> List[Dict[str, Any]]:
         cleaning_text = post["text"]
         if context_city:
             cleaning_text += f"\nContexto de localização verificado da postagem: {context_city}."
-        cleaned, engine, _err = _clean_with_ai(cleaning_text)
+        if _ai_failures >= 3:
+            cleaned, engine, _err = None, "heuristic_fallback", "ai_circuit_open"
+        else:
+            cleaned, engine, _err = _clean_with_ai(cleaning_text)
+            _ai_failures = _ai_failures + 1 if cleaned is None else 0
         if cleaned is None:
             cleaned = _clean_with_heuristic(cleaning_text, post.get("language", "pt"))
             engine = "heuristic_fallback"

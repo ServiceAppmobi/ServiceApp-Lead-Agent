@@ -740,7 +740,9 @@ def crawl_public_reddit_saopaulo(
     # PullPush fallback whenever direct Reddit yielded nothing — including
     # OAuth 403 (token == "") and public-JSON blocks from Actions IPs.
     if not token and direct_fetched == 0:
-        for sub, term in _REDDIT_PULLPUSH_QUERIES:
+        _pp = _REDDIT_PULLPUSH_QUERIES
+        _pp_start = (datetime.now(timezone.utc).hour * 6) % len(_pp)
+        for sub, term in (_pp + _pp)[_pp_start:_pp_start + 6]:
             stats.requests += 1
             try:
                 resp = httpx.get(
@@ -757,6 +759,9 @@ def crawl_public_reddit_saopaulo(
                     timeout=8.0,
                 )
                 if not stats.http(resp, "Reddit PullPush"):
+                    if resp.status_code in (403, 429):
+                        stats.error("PullPush circuit-open for this cycle (rate limited)")
+                        break
                     continue
                 items = resp.json().get("data", [])
                 if isinstance(items, list):
@@ -1035,6 +1040,9 @@ def crawl_gemini_google_search_saopaulo(
     """
     inserted_ids: List[str] = []
     stats = stats or CrawlStats()
+    if not settings.enable_gemini_discovery:
+        stats.error("Gemini Google Search disabled (ENABLE_GEMINI_DISCOVERY=false); free sources carry discovery")
+        return inserted_ids
     if not settings.gemini_api_key:
         stats.error("Gemini Google Search: missing GEMINI_API_KEY")
         return inserted_ids
@@ -1139,8 +1147,11 @@ def crawl_google_news_rss_saopaulo(
         _record_search_queries([q], stats)
         url = f"https://news.google.com/rss/search?q={quote(q)}&hl=pt-BR&gl=BR&ceid=BR:pt-419"
         try:
-            resp = httpx.get(url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"}, timeout=10.0, follow_redirects=True)
+            resp = httpx.get(url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"}, timeout=6.0, follow_redirects=True)
             if not stats.http(resp, "Google News RSS"):
+                if resp.status_code in (403, 429):
+                    stats.error("Google News RSS circuit-open for this cycle (rate limited)")
+                    break
                 continue
             root = ET.fromstring(resp.text)
         except (httpx.HTTPError, ET.ParseError) as exc:
@@ -1185,6 +1196,67 @@ def crawl_google_news_rss_saopaulo(
             if raw_id:
                 inserted_ids.append(raw_id)
 
+    return inserted_ids
+
+
+def crawl_bing_news_rss_saopaulo(
+    db: Database, max_age_days: int = 14, stats: Optional[CrawlStats] = None,
+) -> List[str]:
+    """Free Bing News RSS fallback when Google News RSS is rate-limited.
+    No API key; same intent/location filters as Google News."""
+    inserted_ids: List[str] = []
+    stats = stats or CrawlStats()
+    groups = _rotating_city_groups()
+    city_query = " OR ".join(f'"{city}"' for city in groups[0])
+    queries = [
+        f'("preciso de encanador" OR "preciso de eletricista" OR "quem indica") ({city_query})',
+        f'("preciso de diarista" OR "indicação de pintor" OR "preciso de chaveiro") ({city_query})',
+        f'("técnico de ar condicionado" OR "marido de aluguel" OR "preciso de pedreiro") ({city_query})',
+        f'("quem indica" OR "alguém indica") (marceneiro OR vidraceiro OR serralheiro) ({city_query})',
+    ]
+    cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).timestamp()
+    for q in queries:
+        stats.requests += 1
+        _record_search_queries([q], stats)
+        url = f"https://www.bing.com/news/search?q={quote(q)}&format=rss&setlang=pt-BR"
+        try:
+            resp = httpx.get(url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"}, timeout=6.0, follow_redirects=True)
+            if not stats.http(resp, "Bing News RSS"):
+                if resp.status_code in (403, 429):
+                    break
+                continue
+            root = ET.fromstring(resp.text)
+        except (httpx.HTTPError, ET.ParseError) as exc:
+            stats.error(f"Bing News RSS: {type(exc).__name__}: {exc}")
+            continue
+        items = root.findall(".//item")
+        stats.fetched += len(items)
+        for item in items[:20]:
+            title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
+            link = (item.findtext("link", default="") or "").strip()
+            desc = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", default=""))).strip()
+            published = None
+            try:
+                parsed = email.utils.parsedate_to_datetime(item.findtext("pubDate", default=""))
+                if parsed is not None and cutoff_ts <= parsed.timestamp() <= datetime.now(timezone.utc).timestamp():
+                    published = parsed
+                elif parsed is not None:
+                    stats.reject("stale_or_undated"); continue
+            except (TypeError, ValueError, OverflowError):
+                published = None
+            if not title or not link:
+                stats.reject("missing_title_or_url"); continue
+            text = f"{title}. {desc}".strip()
+            reason = _service_request_rejection(text)
+            if reason:
+                stats.reject(reason); continue
+            raw_id = _ingest_candidate(db, RawPostIn(
+                source=f"BingNews RSS ({ACTIVE_REGION.abbreviation})", text=text[:1000],
+                author_name=f"Cliente {ACTIVE_REGION.abbreviation}", author_url=link[:300],
+                language="pt", post_date=published.strftime("%Y-%m-%d") if published else "",
+            ), stats)
+            if raw_id:
+                inserted_ids.append(raw_id)
     return inserted_ids
 
 
@@ -1362,7 +1434,14 @@ def crawl_bluesky_saopaulo(
     since_iso = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     seen_uris: set[str] = set()
 
-    for query_str, lang_code in _expanded_bluesky_queries():
+    _bsky_queries = _expanded_bluesky_queries()
+    # Cap per cycle, rotating by hour so coverage continues across runs
+    # instead of ~70 sequential requests repeated every expansion ring.
+    _cap = 18
+    if len(_bsky_queries) > _cap:
+        _start = (datetime.now(timezone.utc).hour * _cap) % len(_bsky_queries)
+        _bsky_queries = (_bsky_queries + _bsky_queries)[_start:_start + _cap]
+    for query_str, lang_code in _bsky_queries:
         stats.requests += 1
         stats.queries.append(query_str)
         query_city = find_service_area_city(query_str)
@@ -1378,9 +1457,12 @@ def crawl_bluesky_saopaulo(
                     "since": since_iso,
                 },
                 headers={"User-Agent": "ServiceAppLeadAgent/1.0 (+https://serviceapp.mobi)"},
-                timeout=8.0,
+                timeout=6.0,
             )
             if not stats.http(resp, "Bluesky"):
+                if resp.status_code in (403, 429):
+                    stats.error("Bluesky circuit-open for this cycle (rate limited)")
+                    break
                 continue
             posts = resp.json().get("posts", [])
         except (httpx.HTTPError, ValueError) as exc:
@@ -1592,7 +1674,7 @@ def crawl_threads_saopaulo(
             max_results_per_query, max_age_days, threads_only=True,
             allow_undated=True,
         ))
-    if inserted_ids or search_hits_total or not paid_failed:
+    if inserted_ids or search_hits_total or not paid_failed or not settings.enable_gemini_discovery:
         return inserted_ids
     # Paid backend dead AND DuckDuckGo found nothing: try Gemini below.
 

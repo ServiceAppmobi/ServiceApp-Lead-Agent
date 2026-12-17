@@ -89,21 +89,68 @@ def disable_search_backend(name: str) -> None:
     _DISABLED_SEARCH_BACKENDS.add(name)
 
 
+_DDG_CONSECUTIVE_FAILURES = 0
+_BING_CONSECUTIVE_FAILURES = 0
+
+
+def _bing_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
+    """Free Bing HTML fallback (no key) when DDG/Brave/Serper are dead."""
+    global _BING_CONSECUTIVE_FAILURES
+    if _BING_CONSECUTIVE_FAILURES >= 3:
+        return []
+    try:
+        resp = httpx.get(
+            "https://www.bing.com/search",
+            params={"q": query, "setlang": "pt-BR", "cc": "BR"},
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ServiceAppBot/0.1)"},
+            timeout=6.0, follow_redirects=True,
+        )
+        resp.raise_for_status()
+    except Exception:
+        _BING_CONSECUTIVE_FAILURES += 1
+        return []
+    results: List[Dict[str, str]] = []
+    for block in re.findall(r'<li class="b_algo".*?</li>', resp.text, re.DOTALL):
+        m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.DOTALL)
+        if not m:
+            continue
+        url = html_lib.unescape(m.group(1))
+        title = html_lib.unescape(re.sub(r"<[^>]+>", "", m.group(2))).strip()
+        snip_m = re.search(r"<p[^>]*>(.*?)</p>", block, re.DOTALL)
+        snippet = html_lib.unescape(re.sub(r"<[^>]+>", "", snip_m.group(1))).strip() if snip_m else ""
+        if url.startswith("http"):
+            results.append({"url": url, "title": title, "snippet": snippet, "post_date": ""})
+        if len(results) >= max_results:
+            break
+    if results:
+        _BING_CONSECUTIVE_FAILURES = 0
+    else:
+        _BING_CONSECUTIVE_FAILURES += 1
+    return results
+
+
 def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """
     100% darmowe wyszukiwanie publicznych wyników bez płatnych API (DuckDuckGo HTML endpoint).
+    Circuit-broken after 3 consecutive empty/blocked answers per run and
+    falls back to free Bing HTML, so a blocked DDG cannot stall a run
+    query after query (runs 90/91).
     """
+    global _DDG_CONSECUTIVE_FAILURES
+    if _DDG_CONSECUTIVE_FAILURES >= 3:
+        return _bing_html_search(query, max_results=max_results)
     try:
         resp = httpx.post(
             "https://html.duckduckgo.com/html/",
             data={"q": query, "kl": "br-pt"},
             headers={"User-Agent": "Mozilla/5.0 (compatible; ServiceAppBot/0.1)"},
-            timeout=10.0,
+            timeout=6.0,
             follow_redirects=True,
         )
         resp.raise_for_status()
     except Exception:
-        return []
+        _DDG_CONSECUTIVE_FAILURES += 1
+        return _bing_html_search(query, max_results=max_results)
 
     results: List[Dict[str, str]] = []
     # Parsowanie linków wyników i tytułów
@@ -124,7 +171,11 @@ def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
             results.append({"url": url, "title": title, "snippet": snippet, "post_date": ""})
         if len(results) >= max_results:
             break
-    return results
+    if results:
+        _DDG_CONSECUTIVE_FAILURES = 0
+        return results
+    _DDG_CONSECUTIVE_FAILURES += 1
+    return _bing_html_search(query, max_results=max_results)
 
 
 def discover_providers_free_web(
@@ -200,7 +251,7 @@ def discover_providers_gemini_saopaulo(
     w danej dzielnicy aktywnego regionu przez Gemini Google Search + wyciąga ich publiczny e-mail
     (ze strony www / Google Business / katalogów) i zapisuje do `providers` z has_serviceapp=0.
     """
-    if profession_slug not in PROFESSIONS or not settings.gemini_api_key:
+    if profession_slug not in PROFESSIONS or not settings.gemini_api_key or not settings.enable_gemini_discovery:
         return []
 
     prof = PROFESSIONS[profession_slug]
@@ -572,6 +623,7 @@ def discover_providers_for_lead(
         len(result["saved"]) < wanted
         and result["queries_used"] < budget
         and settings.gemini_api_key
+        and settings.enable_gemini_discovery
     ):
         result["queries_used"] += 1
         before = {
