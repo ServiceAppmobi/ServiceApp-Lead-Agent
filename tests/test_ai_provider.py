@@ -18,13 +18,23 @@ def test_no_key_no_provider(monkeypatch):
     assert chinese_provider() is None
 
 
+def test_deepseek_primary_even_with_qwen(monkeypatch):
+    monkeypatch.setenv("QWEN_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.delenv("AI_TEXT_PROVIDER", raising=False)
+    name, base, _key, model = chinese_provider()
+    assert name == "deepseek" and "api.deepseek.com" in base and model == "deepseek-chat"
+
+
 def test_qwen_default_singapore(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("QWEN_API_KEY", "test-key")
     name, base, _key, model = chinese_provider()
     assert name == "qwen" and "dashscope-intl" in base and model == "qwen-flash"
 
 
 def test_chat_json_sanitizes_and_parses(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("QWEN_API_KEY", "test-key")
     captured = {}
 
