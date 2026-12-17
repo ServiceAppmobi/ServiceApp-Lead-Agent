@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import re
 import smtplib
 import uuid
 from email.mime.image import MIMEImage
@@ -200,12 +202,7 @@ def render_email_step(
             <tr>
               <td align="center" style="padding:22px 20px;">
                 {_brand_logo_html(size=15)}
-                <div style="margin-top:14px;">
-                  {_download_app_button_html(download_url, lang="pt", compact=True)}
-                </div>
                 <p style="margin:12px 0 0;font-size:12.5px;font-weight:700;line-height:1.6;color:{BRAND_INK};">
-                  <a href="mailto:office@serviceapp.mobi" style="color:{BRAND_INK};text-decoration:none;">Ajuda</a>
-                  <span style="color:#B9C6D6;margin:0 6px;">|</span>
                   <a href="{unsub_url}" style="color:{BRAND_INK};text-decoration:none;">Descadastrar</a>
                 </p>
                 <p style="margin:12px auto 0;max-width:440px;font-size:11.5px;line-height:1.6;color:{BRAND_MUTED};">
@@ -228,9 +225,6 @@ def render_email_step(
           <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
             <tr>
               <td align="left" valign="middle">{_brand_logo_html(size=18)}</td>
-              <td align="right" valign="middle">
-                {_download_app_button_html(download_url, lang=email_lang, compact=True)}
-              </td>
             </tr>
           </table>
         </td>
@@ -239,11 +233,11 @@ def render_email_step(
     if step == 1:
         version = _choose_ab_version(lead["lead_id"], provider["provider_id"])
         if version == "A":
-            subject = f"Novo pedido perto de você: {prof} em {loc} ({dist_str})"
+            subject = f"{first_name}, pedido de {prof} em {loc}?"
         elif version == "B":
-            subject = f"URGENTE: Cliente em {loc} procura {prof} ({dist_str})"
+            subject = f"{first_name}, cliente em {loc} procura {prof}"
         else:
-            subject = f"Pedido de ~R$ {val_brl} em {loc} aguardando {prof} ({dist_str})"
+            subject = f"{first_name}, tem um pedido perto de você ({dist_str})"
 
         lead_rows = (
             _lead_row_html("Serviço", lead["service_detail"])
@@ -345,10 +339,6 @@ def render_email_step(
           <p style="margin:10px 0 0;text-align:center;font-size:12px;line-height:1.5;color:{BRAND_MUTED};">
             Pagamento seguro via Stripe &bull; Cartão &bull; Apple Pay &bull; Google Pay &bull; Pix
           </p>
-          <a href="{download_url}"
-            style="display:block;margin-top:12px;background:#ffffff;color:{BRAND_BLUE};border:2px solid {BRAND_BLUE};text-decoration:none;text-align:center;font-size:13.5px;font-weight:900;padding:13px 20px;border-radius:16px;">
-            BAIXAR SERVICEAPP &mdash; 3 LEADS GRÁTIS
-          </a>
         </td>
       </tr>
 
@@ -370,11 +360,6 @@ def render_email_step(
                   {_check_item_html("Notificações de novos pedidos na hora no celular")}
                   {_check_item_html("Recepcionista de IA atende por você enquanto trabalha")}
                 </table>
-                <p style="margin:14px 0 0;">
-                  <a href="{download_url}" style="font-size:14px;font-weight:800;color:{BRAND_BLUE};text-decoration:none;">
-                    Conhecer o ServiceApp &rsaquo;
-                  </a>
-                </p>
               </td>
             </tr>
           </table>
@@ -417,7 +402,7 @@ def render_email_step(
 
     elif step == 2:
         version = "SEQ2"
-        subject = f"Esse pedido em {loc} vai para outro {prof} em breve"
+        subject = f"{first_name}, o pedido em {loc} ainda está aberto"
         body_rows = f"""
       <tr>
         <td style="padding:0 20px;">
@@ -457,7 +442,7 @@ def render_email_step(
 
     else:
         version = "SEQ3"
-        subject = f"{weekly_count} novos pedidos em {ACTIVE_REGION.main_city} esta semana para {prof}"
+        subject = f"{first_name}, pedidos de {prof} esta semana"
         body_rows = f"""
       <tr>
         <td style="padding:0 20px;">
@@ -508,7 +493,14 @@ def render_email_step(
     return version, subject, html
 
 
-def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str, from_address: str = "") -> str:
+def _plain_text(html_body: str) -> str:
+    text=re.sub(r'<(script|style)[^>]*>.*?</\1>','',html_body,flags=re.S|re.I)
+    text=re.sub(r'<br\s*/?>|</p>|</tr>|</h[1-6]>','\n',text,flags=re.I)
+    text=re.sub(r'<[^>]+>',' ',text)
+    import html as _h; text=_h.unescape(text)
+    return re.sub(r'\n[ \t]+','\n',re.sub(r'[ \t]+',' ',text)).strip()+"\n\nAbraço,\nPawel — ServiceApp\nPara não receber mais: responda DESCADASTRAR.\n"
+
+def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str, from_address: str = "", text_body: str = "") -> str:
     """
     Wysyłka przez Twoją własną skrzynkę Outlook / Microsoft 365 SMTP
     (np. smtp.office365.com:587 STARTTLS) — zero zewnętrznych opłat.
@@ -519,9 +511,10 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str, from_add
     msg = MIMEMultipart("related")
     msg["Subject"] = subject
     msg["From"] = from_address or settings.email_from
-    msg["Reply-To"] = from_address or settings.email_from
+    msg["Reply-To"] = os.getenv("EMAIL_REPLY_TO","office@serviceapp.mobi")
     msg["To"] = to_email
     alt = MIMEMultipart("alternative")
+    alt.attach(MIMEText(text_body or _plain_text(html_body), "plain", "utf-8"))
     alt.attach(MIMEText(html_body, "html", "utf-8"))
     msg.attach(alt)
 
@@ -555,7 +548,9 @@ def _dispatch_email_with_id(
     if settings.email_provider == "resend" and settings.resend_api_key:
         payload: Dict[str, Any] = {
             "from": from_address or settings.email_from,
-            "reply_to": from_address or settings.email_from,
+            "reply_to": os.getenv("EMAIL_REPLY_TO","office@serviceapp.mobi"),
+            "text": _plain_text(html_body),
+            "headers": {"List-Unsubscribe": "<mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp>"},
             "to": [to_email],
             "subject": subject,
             "html": html_body,

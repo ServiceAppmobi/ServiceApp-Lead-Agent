@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import datetime as _dt
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -807,7 +808,7 @@ MAX_DAILY_EMAILS_HARD_CAP = 20
 # wychodziły jako office@serviceapp.mobi, bo workflow w ogóle nie przekazywał
 # LEAD_EMAIL_FROM, a ustawiony sekret mógł nadpisać domyślną wartość.
 # Raporty do Pawła nadal idą z email_from (office@serviceapp.mobi).
-LEAD_EMAIL_FROM = "ServiceApp <new.lead@serviceapp.mobi>"
+LEAD_EMAIL_FROM = "Pawel da ServiceApp <new.lead@serviceapp.mobi>"
 
 
 def _lead_email_from() -> str:
@@ -820,6 +821,15 @@ def _lead_email_from() -> str:
     return LEAD_EMAIL_FROM
 
 
+def warmup_daily_cap(today=None) -> int:
+    """5/day first week from EMAIL_WARMUP_START_DATE (default 2026-12-17),
+    +5/week, hard cap 20. Cold mail had zero opens; ramp the domain."""
+    raw=os.getenv("EMAIL_WARMUP_START_DATE","2026-12-17").strip()
+    try:start=_dt.date.fromisoformat(raw)
+    except ValueError:start=_dt.date(2026,12,17)
+    days=max(0,((today or _dt.date.today())-start).days)
+    return min(MAX_DAILY_EMAILS_HARD_CAP,5+5*(days//7))
+
 def _max_daily_emails() -> int:
     # Sekret MAX_DAILY_EMAILS=50 (albo domyślne '50' w workflow) NIE podnosi
     # limitu: skuteczny limit to zawsze co najwyżej 20/dzień/region.
@@ -828,7 +838,7 @@ def _max_daily_emails() -> int:
         configured = int(os.getenv("MAX_DAILY_EMAILS", str(MAX_DAILY_EMAILS_HARD_CAP)))
     except (TypeError, ValueError):
         configured = MAX_DAILY_EMAILS_HARD_CAP
-    return max(0, min(configured, MAX_DAILY_EMAILS_HARD_CAP))
+    return max(0, min(configured, warmup_daily_cap()))
 
 
 @dataclass
@@ -945,7 +955,7 @@ class Settings:
             configured = int(self.max_daily_emails)
         except (TypeError, ValueError):
             configured = MAX_DAILY_EMAILS_HARD_CAP
-        self.max_daily_emails = max(0, min(configured, MAX_DAILY_EMAILS_HARD_CAP))
+        self.max_daily_emails = max(0, min(configured, warmup_daily_cap()))
         # Nadawca ofert wymuszony także przy Settings(lead_email_from=...).
         self.lead_email_from = LEAD_EMAIL_FROM
 
