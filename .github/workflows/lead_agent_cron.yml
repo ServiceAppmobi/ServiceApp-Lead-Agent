@@ -1,4 +1,4 @@
-concurrency:{"group":"lead-agent","cancel-in-progress":false}
+concurrency: {"group":"lead-agent","cancel-in-progress":false}
 
 name: ServiceApp Lead Agent (São Paulo 24/7)
 
