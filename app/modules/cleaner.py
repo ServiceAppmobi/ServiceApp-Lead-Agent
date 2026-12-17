@@ -14,6 +14,7 @@ from app.config import (
     matches_service_keyword,
     settings,
 )
+import os
 from app.ai_provider import chinese_chat_json, chinese_provider
 from app.database import Database, utc_now_iso
 from app.models import CleanedLeadSchema
@@ -55,7 +56,8 @@ def _clean_with_ai(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Opt
                 return CleanedLeadSchema.model_validate_json(text), engine, None
             except Exception as exc:
                 error = f"{engine} invalid JSON: {exc}"
-        # fall through to Gemini
+        if os.getenv("AI_TEXT_PROVIDER", "deepseek").strip().lower() in ("deepseek", "qwen", "chinese"):
+            return None, "heuristic_fallback", error
         cleaned, gem_engine, gem_error = _clean_with_gemini(raw_text)
         if cleaned is not None:
             return cleaned, gem_engine, None
