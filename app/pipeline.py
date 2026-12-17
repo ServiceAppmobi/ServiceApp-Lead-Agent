@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timedelta, timezone
 from dataclasses import asdict
 from typing import Any, Dict, List
@@ -10,6 +11,7 @@ from app.database import Database
 from app.modules.cleaner import clean_unprocessed_posts
 from app.modules.crawler import (
     CrawlStats,
+    crawl_bing_news_rss_saopaulo,
     crawl_bluesky_saopaulo,
     crawl_demo_sao_paulo_batch,
     crawl_free_web_saopaulo,
@@ -42,6 +44,7 @@ def _run_cycle_once(
     crawl_threads: bool = False,
     crawl_public_web: bool = False,
     ensure_seed_providers: bool = True,
+    deadline: float | None = None,
 ) -> Dict[str, Any]:
     """
     Uruchamia kompletny przepływ 5 modułów:
@@ -87,6 +90,7 @@ def _run_cycle_once(
     for enabled, source, crawler in (
         (crawl_gemini_search, "Gemini Google Search", crawl_gemini_google_search_saopaulo),
         (crawl_google_news_rss, "Google News RSS", crawl_google_news_rss_saopaulo),
+        (crawl_google_news_rss, "Bing News RSS", crawl_bing_news_rss_saopaulo),
         (crawl_bluesky, "Bluesky", crawl_bluesky_saopaulo),
         (crawl_threads, "Threads", crawl_threads_saopaulo),
         (crawl_reddit, "Reddit", crawl_public_reddit_saopaulo),
@@ -95,6 +99,11 @@ def _run_cycle_once(
     ):
         if not enabled:
             continue
+        if deadline is not None and time.monotonic() > deadline - 480:
+            print(f"[pipeline] reserving last 8min for clean/send; skipping {source}")
+            summary["crawl_sources"][source] = 0
+            continue
+        print(f"[pipeline] source start: {source}")
         stats = CrawlStats()
         source_stats[source] = stats
         found = crawler(db, stats=stats)
@@ -104,13 +113,20 @@ def _run_cycle_once(
     summary["crawled_raw_posts"] = len(crawled_ids)
 
     # 2. CLEANER / AI
-    cleaned_leads = clean_unprocessed_posts(db)
+    cleaned_leads = clean_unprocessed_posts(db, deadline=(deadline - 300 if deadline else None))
     summary["cleaned_leads"] = len(cleaned_leads)
 
     # Przetwarzamy wszystkie leady o statusie 'new'
-    pending_leads = db.fetch_all("SELECT * FROM leads WHERE status = 'new' ORDER BY created_at ASC")
+    # Cap per cycle (newest first): unbounded pending + per-lead provider
+    # search is what kept runs 90/91 from ever reaching the sender.
+    pending_leads = db.fetch_all(
+        "SELECT * FROM leads WHERE status = 'new' ORDER BY created_at DESC LIMIT 40"
+    )
 
     for lead in pending_leads:
+        if deadline is not None and time.monotonic() > deadline:
+            print("[pipeline] time budget reached in lead loop; remaining leads next run")
+            break
         city_counts = summary["leads_by_city"].setdefault(
             lead["city"], {"approved": 0, "rejected": 0},
         )
@@ -166,7 +182,7 @@ def _run_cycle_once(
                 matched = match_providers_for_lead(
                     db, lead, max_providers=settings.max_providers_per_lead * 3
                 )
-        if not searched_on_demand and len(matched) < settings.max_providers_per_lead and settings.gemini_api_key:
+        if not searched_on_demand and len(matched) < settings.max_providers_per_lead and settings.gemini_api_key and settings.enable_gemini_discovery:
             newly_found = discover_providers_gemini_saopaulo(
                 db,
                 lead["service_category"],
@@ -261,12 +277,22 @@ def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
         "crawl_google_news_rss", "crawl_bluesky", "crawl_threads",
         "crawl_public_web",
     ))
+    budget = max(60, int(getattr(settings, "run_time_budget_seconds", 1800)))
+    deadline = time.monotonic() + budget
+    print(
+        f"[pipeline] run start dry_run={settings.dry_run} "
+        f"daily_limit={daily_limit} budget_s={budget} "
+        f"gemini_discovery={settings.enable_gemini_discovery}"
+    )
     base_snapshot = dict(ACTIVE_REGION.cities)
     steps: List[Dict[str, Any]] = []
     summary: Dict[str, Any] = {}
     try:
         rings: List[Any] = [None] + (expansion_rings() if searching else [])
-        for ring in rings:
+        for ring_index, ring in enumerate(rings):
+            if ring_index > 0 and time.monotonic() > deadline:
+                print("[area-expansion] time budget reached; stopping expansion, next hourly run continues")
+                break
             added: List[str] = []
             if ring is not None:
                 if _emails_sent_last_24h(db) >= daily_limit:
@@ -277,7 +303,14 @@ def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
                     f"({_emails_sent_last_24h(db)}/{daily_limit}); "
                     f"rozszerzam obszar: {ring.label} (+{len(added)} miast)"
                 )
-            summary = _run_cycle_once(db, **kwargs)
+            cycle_kwargs = dict(kwargs)
+            if ring_index > 0:
+                # Bluesky/Reddit queries are main-city/global, identical on
+                # every ring; re-running them per ring multiplied dead-source
+                # latency x5. Expanded rings use city-specific sources only.
+                cycle_kwargs["crawl_bluesky"] = False
+                cycle_kwargs["crawl_reddit"] = False
+            summary = _run_cycle_once(db, deadline=deadline, **cycle_kwargs)
             sent_total = _emails_sent_last_24h(db)
             step = {
                 "area": ACTIVE_REGION.label if ring is None else ring.label,

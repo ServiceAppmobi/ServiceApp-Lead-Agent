@@ -861,9 +861,18 @@ class Settings:
     # On-demand provider web search for leads with no database match.
     enable_provider_web_search: bool = _env_bool("ENABLE_PROVIDER_WEB_SEARCH", True)
     provider_search_max_queries_per_lead: int = int(
-        os.getenv("PROVIDER_SEARCH_MAX_QUERIES_PER_LEAD", "6")
+        os.getenv("PROVIDER_SEARCH_MAX_QUERIES_PER_LEAD", "3")
     )
     max_distance_km: float = float(os.getenv("MAX_DISTANCE_KM", "25.0"))
+    # Hard wall-clock budget for one hourly run (runs 90/91 hung >1h and
+    # overlapped). Discovery stops at the deadline; sending already-found
+    # leads is never blocked by a dead source.
+    run_time_budget_seconds: int = int(os.getenv("LEAD_AGENT_TIME_BUDGET_SECONDS", "1800"))
+    # Gemini credits are depleted and Pawel moved text AI to DeepSeek.
+    # Google-Search-grounded Gemini discovery is OFF unless explicitly
+    # re-enabled after credits are restored; free Bing/Bluesky/RSS/DDG
+    # sources carry discovery meanwhile.
+    enable_gemini_discovery: bool = _env_bool("ENABLE_GEMINI_DISCOVERY", False)
     enforce_send_hours: bool = _env_bool("ENFORCE_SEND_HOURS", False)
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "").strip()
     gemini_model: str = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
