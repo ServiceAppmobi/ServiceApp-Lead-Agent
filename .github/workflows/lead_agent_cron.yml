@@ -1,3 +1,5 @@
+concurrency:{"group":"lead-agent","cancel-in-progress":false}
+
 name: ServiceApp Lead Agent (São Paulo 24/7)
 
 on:
@@ -31,6 +33,7 @@ on:
 jobs:
   run-lead-agent:
     runs-on: ubuntu-latest
+    "timeout-minutes":40
     steps:
       - uses: actions/checkout@v4
 
