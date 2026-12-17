@@ -42,7 +42,7 @@ def chinese_provider() -> Optional[Tuple[str, str, str, str]]:
     return providers[0] if providers else None
 
 
-def chinese_chat_json(system_prompt: str, user_text: str, timeout: float = 30.0) -> Tuple[Optional[str], str, Optional[str]]:
+def chinese_chat_json(system_prompt: str, user_text: str, timeout: float = 15.0) -> Tuple[Optional[str], str, Optional[str]]:
     """Return (json_text, engine, error). Sanitizes user_text before sending."""
     providers = _providers()
     if not providers:
