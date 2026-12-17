@@ -55,6 +55,8 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           QWEN_API_KEY: ${{ secrets.QWEN_API_KEY }}
+          AI_TEXT_PROVIDER:  deepseek
+          MAX_DAILY_EMAILS:  "20"
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           REDDIT_CLIENT_ID: ${{ secrets.REDDIT_CLIENT_ID }}
           REDDIT_CLIENT_SECRET: ${{ secrets.REDDIT_CLIENT_SECRET }}
@@ -70,6 +72,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           QWEN_API_KEY: ${{ secrets.QWEN_API_KEY }}
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          AI_TEXT_PROVIDER:  deepseek
           EMAIL_PROVIDER: ${{ secrets.EMAIL_PROVIDER || 'resend' }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM || 'ServiceApp <office@serviceapp.mobi>' }}
@@ -89,7 +92,7 @@ jobs:
           BRAVE_SEARCH_API_KEY: ${{ secrets.BRAVE_SEARCH_API_KEY }}
           SERPER_API_KEY: ${{ secrets.SERPER_API_KEY }}
           SERVICEAPP_DOWNLOAD_URL: https://mobile.serviceapp.mobi
-          MAX_DAILY_EMAILS: ${{ secrets.MAX_DAILY_EMAILS || '50' }}
+          MAX_DAILY_EMAILS:  "20"
           MAX_PROVIDERS_PER_LEAD: "3"
           ENFORCE_SEND_HOURS: "true"
           REPORT_EMAIL: ${{ secrets.REPORT_EMAIL || 'pawel.karolak@serviceapp.mobi' }}
@@ -107,8 +110,8 @@ jobs:
           if [ -z "$TEST_EMAIL" ] || [ "$SEND_REPORT_NOW" = "true" ]; then
             HOUR_UTC=$(date -u +%H)
             if [ "$SEND_REPORT_NOW" = "true" ] || [ "$HOUR_UTC" = "21" ]; then
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups --report-email "$REPORT_EMAIL" "${EXTRA_ARGS[@]}"
+              python run_agent.py --sync-aws --google-news-rss --bluesky --reddit --threads --followups --report-email "$REPORT_EMAIL" "${EXTRA_ARGS[@]}"
             else
-              python run_agent.py --sync-aws --gemini-search --google-news-rss --bluesky --reddit --threads --followups "${EXTRA_ARGS[@]}"
+              python run_agent.py --sync-aws --google-news-rss --bluesky --reddit --threads --followups "${EXTRA_ARGS[@]}"
             fi
           fi
