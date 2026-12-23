@@ -6,13 +6,8 @@ order (stale first) but only the first 20 were evaluated; Bing HTML
 returned unrelated hits that reset circuit breakers; AWS lead sync
 retried 30 leads against an unreachable host every run.
 """
-import sys
-import types
-
-for name in ("data", "data.sp_seed_data"):
-    sys.modules.setdefault(name, types.ModuleType(name))
-sys.modules["data.sp_seed_data"].SAO_PAULO_DEMO_POSTS = []
-sys.modules["data.sp_seed_data"].SAO_PAULO_SEED_PROVIDERS = []
+import email.utils
+from datetime import datetime, timedelta, timezone
 
 import app.modules.crawler as crawler
 from app.modules import provider_discovery as pd
@@ -39,7 +34,7 @@ class FakeDB:
 
 
 def test_bing_garbage_hits_are_filtered_and_count_as_failure(monkeypatch):
-    pd._BING_CONSECUTIVE_FAILURES = 0
+    monkeypatch.setattr(pd, "_BING_CONSECUTIVE_FAILURES", 0)
     garbage = (
         '<li class="b_algo"><h2><a href="https://example.com/pizza">'
         "Pizza Hut Brasil: Ofertas</a></h2><p>delivery pizza</p></li>"
@@ -69,7 +64,7 @@ def test_google_news_evaluates_beyond_first_20_fresh_first(monkeypatch):
     fresh = (
         "<item><title>Procuro eletricista em São Paulo, quem indica?</title>"
         "<link>https://example.com/fresh</link>"
-        "<pubDate>Wed, 23 Dec 2026 10:00:00 GMT</pubDate></item>"
+        f"<pubDate>{email.utils.format_datetime(datetime.now(timezone.utc) - timedelta(hours=1))}</pubDate></item>"
     )
     rss = f"<rss><channel>{stale}{fresh}</channel></rss>"
     monkeypatch.setattr(crawler.httpx, "get", lambda *a, **k: FakeResp(200, rss))

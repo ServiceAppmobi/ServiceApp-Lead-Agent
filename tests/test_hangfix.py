@@ -1,10 +1,4 @@
 """Regression tests for runs 90/91 hang + zero sends (17 Dec 2026)."""
-import sys, types, time
-# crawler imports seed data not needed here
-for name in ("data", "data.sp_seed_data"):
-    sys.modules.setdefault(name, types.ModuleType(name))
-sys.modules["data.sp_seed_data"].SAO_PAULO_DEMO_POSTS = []
-sys.modules["data.sp_seed_data"].SAO_PAULO_SEED_PROVIDERS = []
 
 from app.config import settings
 from app.modules import provider_discovery as pd
@@ -32,8 +26,8 @@ def test_gemini_discovery_off_by_default():
 
 
 def test_ddg_circuit_breaks_to_bing(monkeypatch):
-    pd._DDG_CONSECUTIVE_FAILURES = 0
-    pd._BING_CONSECUTIVE_FAILURES = 0
+    monkeypatch.setattr(pd, "_DDG_CONSECUTIVE_FAILURES", 0)
+    monkeypatch.setattr(pd, "_BING_CONSECUTIVE_FAILURES", 0)
     calls = {"ddg": 0, "bing": 0}
     def fake_post(*a, **k):
         calls["ddg"] += 1
