@@ -1244,6 +1244,12 @@ def test_expanded_reddit_crawler_multi_subreddit_and_pullpush_fallback(monkeypat
             return RespJSON(404, {})
 
         monkeypatch.setattr("app.modules.crawler.httpx.get", fake_get_fallback)
+        # PullPush queries rotate by UTC hour; pin them so this test does
+        # not depend on the time of day it runs.
+        monkeypatch.setattr(
+            "app.modules.crawler._REDDIT_PULLPUSH_QUERIES",
+            (("saopaulo", "eletricista"),),
+        )
         inserted_b = crawl_public_reddit_saopaulo(db_b, max_age_days=14)
         assert len(inserted_b) == 1
         row_b = db_b.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_b[0],))
