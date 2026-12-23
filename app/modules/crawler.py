@@ -484,6 +484,24 @@ def _facebook_search_queries(city_query: str) -> List[str]:
     return [f"site:facebook.com {intent} {cluster} ({city_query})" for cluster in clusters]
 
 
+def _facebook_groups_search_queries(city_query: str) -> List[str]:
+    """site:facebook.com/groups variants with indication intent.
+
+    Verified 23 Dec 2026: these return ~100 fresh items per query in
+    Google News RSS, while the plain news queries returned 0 and
+    site:facebook.com mixes in provider pages/ads. Group posts are
+    where residents actually ask for recommendations.
+    """
+    intent = '("preciso de indicação" OR "indicação de" OR "alguém conhece" OR "me indiquem" OR "quem indica")'
+    clusters = [
+        '(eletricista OR encanador OR chaveiro OR "ar condicionado")',
+        '(diarista OR faxineira OR pintor OR pedreiro OR "marido de aluguel")',
+        '(mecânico OR frete OR mudança OR marceneiro OR vidraceiro)',
+        '("cuidador de idosos" OR babá OR manicure OR cabeleireiro OR dedetização)',
+    ]
+    return [f"site:facebook.com/groups {intent} {cluster} ({city_query})" for cluster in clusters]
+
+
 def crawl_public_web_requests(
     db: Database,
     max_age_days: int = 14,
@@ -1116,26 +1134,13 @@ def crawl_google_news_rss_saopaulo(
         for group in _rotating_city_groups()
     ]
     stats.planned_cities.extend(city for group in _rotating_city_groups() for city in group)
+    # Verified 23 Dec 2026: the plain news queries returned 0 items and
+    # only site:facebook.com queries return real resident requests, so
+    # spend the request budget there (12 queries instead of 20, which
+    # also reduces Google News 429s across expansion rings/regions).
     queries = [
-        f'("preciso de encanador" OR "indicação de encanador" OR "preciso de eletricista") ({city_queries[0]})',
-        f'("indicação de diarista" OR "preciso de pedreiro" OR "indicação de pintor") ({city_queries[0]})',
-        f'("preciso de chaveiro" OR "técnico de ar condicionado" OR "marido de aluguel") ({city_queries[1]})',
-        f'("indicação de mecânico" OR "indicação de veterinário" OR "frete mudança") ({city_queries[1]})',
-        f'("quem indica" OR "alguém indica" OR "preciso contratar" OR "procuro") '
-        f'(eletricista OR encanador OR diarista OR chaveiro) ({city_queries[0]})',
-        f'("quem indica" OR "alguém indica" OR "preciso contratar" OR "procuro") '
-        f'(pintor OR pedreiro OR "ar condicionado" OR mecânico) ({city_queries[1]})',
-        f'("preciso de" OR "quem indica" OR "alguém indica") '
-        f'(marceneiro OR vidraceiro OR serralheiro OR telhadista OR dedetização) ({city_queries[0]})',
-        f'("preciso de" OR "quem indica" OR "alguém indica") '
-        f'("cuidador de idosos" OR babá OR manicure OR cabeleireiro OR fotógrafo) ({city_queries[1]})',
-        f'("preciso de" OR "quem indica" OR "alguém indica") '
-        f'(buffet OR churrasqueiro OR "aula particular" OR fisioterapeuta OR costureira) ({city_queries[0]})',
-        f'("preciso de" OR "quem indica" OR "alguém indica") '
-        f'("assistência técnica" OR piscineiro OR impermeabilização OR "instalação de câmeras") ({city_queries[1]})',
-        # Public Facebook posts via the same free RSS search.
         *_facebook_search_queries(city_queries[0]),
-        *_facebook_search_queries(city_queries[1])[:2],
+        *_facebook_groups_search_queries(city_queries[1]),
     ]
     # `when:` bounds the RSS window, which is the source-indicated freshness
     # that lets undated items through at lower confidence.
@@ -1160,8 +1165,23 @@ def crawl_google_news_rss_saopaulo(
 
         items = root.findall(".//item")
         stats.fetched += len(items)
-        stats.not_evaluated += max(0, len(items) - 20)
-        for item in items[:20]:
+        # RSS returns up to 100 items in relevance order, stale posts
+        # first (a 2017 post headed the list on 23 Dec 2026). Evaluating
+        # only the first 20 discarded fresh requests deeper in the feed,
+        # so sort fresh-first and evaluate the whole feed: the text
+        # filter is cheap and this is the main free discovery source.
+        def _pub_ts(element) -> float:
+            try:
+                parsed = email.utils.parsedate_to_datetime(
+                    element.findtext("pubDate", default="")
+                )
+                return parsed.timestamp() if parsed is not None else 0.0
+            except (TypeError, ValueError, OverflowError):
+                return 0.0
+
+        items = sorted(items, key=_pub_ts, reverse=True)
+        stats.not_evaluated += max(0, len(items) - 100)
+        for item in items[:100]:
             title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
             link = (item.findtext("link", default="") or "").strip()
             desc = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("description", default=""))).strip()
@@ -1179,6 +1199,8 @@ def crawl_google_news_rss_saopaulo(
             if not title or not link:
                 stats.reject("missing_title_or_url")
                 continue
+            if "news.google.com" in desc:
+                desc = ""
             text = f"{title}. {desc}".strip()
             reason = _service_request_rejection(text)
             if reason:
@@ -1277,7 +1299,14 @@ _BLUESKY_QUERIES = [
 
 
 def _expanded_bluesky_queries(now_utc: Optional[datetime] = None) -> List[tuple[str, str]]:
-    queries = list(_BLUESKY_QUERIES)
+    # Intent-first queries first: bare service keywords mostly return
+    # provider ads/chatter that the geo/intent filter then rejects.
+    queries = [
+        (f"{intent} {service}", "pt")
+        for intent in ("alguém indica", "quem indica", "preciso de")
+        for service in ("eletricista", "encanador", "diarista", "chaveiro")
+    ]
+    queries.extend(_BLUESKY_QUERIES)
     queries.extend(
         (cfg.keywords_pt[0], "pt")
         for cfg in PROFESSIONS.values()
@@ -1365,6 +1394,24 @@ _BLUESKY_SELF_PROMO_MARKERS = (
     "conta de luz",
     "quando o veterinário indica",
     "quando o veterinario indica",
+    # Provider ads that dominate site:facebook.com RSS results
+    # (verified 23 Dec 2026): they pass intent phrases like "preciso"
+    # only via "precisou de ...?" sales copy.
+    "precisou de",
+    "realizamos",
+    "trabalhamos com",
+    "está trabalhando",
+    "esta trabalhando",
+    "estou trabalhando",
+    "ofereço",
+    "ofereco",
+    "atendo em",
+    "chama no whatsapp",
+    "chame no whatsapp",
+    "peça seu orçamento",
+    "peca seu orcamento",
+    "orçamento gratuito",
+    "orcamento gratuito",
 )
 
 _BLUESKY_ENGLISH_SERVICE_TERMS = (
@@ -1439,8 +1486,11 @@ def crawl_bluesky_saopaulo(
     # instead of ~70 sequential requests repeated every expansion ring.
     _cap = 18
     if len(_bsky_queries) > _cap:
-        _start = (datetime.now(timezone.utc).hour * _cap) % len(_bsky_queries)
-        _bsky_queries = (_bsky_queries + _bsky_queries)[_start:_start + _cap]
+        # Always run the intent-first head; rotate only the tail so
+        # coverage continues without dropping the best queries.
+        _head, _tail = _bsky_queries[:6], _bsky_queries[6:]
+        _start = (datetime.now(timezone.utc).hour * (_cap - 6)) % len(_tail)
+        _bsky_queries = _head + (_tail + _tail)[_start:_start + _cap - 6]
     for query_str, lang_code in _bsky_queries:
         stats.requests += 1
         stats.queries.append(query_str)

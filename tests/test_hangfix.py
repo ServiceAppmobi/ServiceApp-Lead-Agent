@@ -40,7 +40,7 @@ def test_ddg_circuit_breaks_to_bing(monkeypatch):
         raise Exception("blocked")
     def fake_get(*a, **k):
         calls["bing"] += 1
-        return FakeResp(200, '<li class="b_algo"><h2><a href="https://example.com/x">Enc</a></h2><p>contato</p></li>')
+        return FakeResp(200, '<li class="b_algo"><h2><a href="https://example.com/x">Encanador São Paulo</a></h2><p>encanador contato</p></li>')
     monkeypatch.setattr(pd.httpx, "post", fake_post)
     monkeypatch.setattr(pd.httpx, "get", fake_get)
     for _ in range(5):
