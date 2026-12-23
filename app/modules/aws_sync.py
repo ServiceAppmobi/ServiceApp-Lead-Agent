@@ -156,3 +156,54 @@ def push_event_to_aws_webservice(event_type: str, data: Dict[str, Any]) -> Dict[
         return {"status": "sent", "event_type": event_type}
     except Exception as exc:
         return {"status": "error", "event_type": event_type, "detail": str(exc)}
+
+
+def sync_leads_to_aws(leads, public_base_url: str, cron_sync_token: str, post_fn=None) -> Dict[str, Any]:
+    """POST ready/sent leads to the production API, fail-closed.
+
+    Circuit-breaks on the first connection error: when
+    leads.serviceapp.mobi is unreachable (empty reply, verified
+    23 Dec 2026) retrying the same 30 leads every hour in both regions
+    only burned run time and hid the real cause. One failed attempt is
+    enough evidence the host is down; the next hourly run retries.
+    """
+    report: Dict[str, Any] = {
+        "eligible": len(leads),
+        "attempted": 0,
+        "synced": 0,
+        "failed": 0,
+        "http_statuses": {},
+    }
+    if not cron_sync_token:
+        report["configuration_error"] = "CRON_SYNC_TOKEN is missing; AWS sync was not attempted."
+        print("[AWS SYNC] CRON_SYNC_TOKEN missing; refusing unauthenticated sync.")
+        return report
+    post = post_fn or httpx.post
+    headers = {"X-Sync-Token": cron_sync_token}
+    for row in leads:
+        report["attempted"] += 1
+        try:
+            resp = post(
+                f"{public_base_url.rstrip('/')}/api/sync/lead",
+                json=row,
+                headers=headers,
+                timeout=6.0,
+            )
+        except Exception as exc:
+            report["failed"] += 1
+            report["host_unreachable"] = type(exc).__name__
+            print(
+                f"[AWS SYNC] Host unreachable ({type(exc).__name__}); "
+                "stopping sync for this run instead of retrying every lead."
+            )
+            break
+        status_key = str(resp.status_code)
+        report["http_statuses"][status_key] = report["http_statuses"].get(status_key, 0) + 1
+        if resp.status_code < 400:
+            report["synced"] += 1
+        else:
+            report["failed"] += 1
+            print(f"[AWS SYNC] API rejected one eligible lead: HTTP {resp.status_code}.")
+    if not leads:
+        print("[AWS SYNC] No leads in ready_to_send/sent state; nothing was eligible.")
+    return report

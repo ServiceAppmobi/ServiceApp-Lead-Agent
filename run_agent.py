@@ -12,7 +12,7 @@ import httpx
 
 from app.config import ACTIVE_REGION, REGIONS, settings
 from app.database import Database
-from app.modules.aws_sync import sync_providers_from_aws_webservice
+from app.modules.aws_sync import sync_leads_to_aws, sync_providers_from_aws_webservice
 from app.modules.email_verification import merge_suppression_state
 from app.modules.reporting import (
     render_markdown_report,
@@ -282,41 +282,9 @@ def main() -> None:
         leads_to_sync = db.fetch_all(
             "SELECT * FROM leads WHERE status IN ('ready_to_send', 'sent') ORDER BY created_at DESC LIMIT 30"
         )
-        sync_report = {
-            "eligible": len(leads_to_sync),
-            "attempted": 0,
-            "synced": 0,
-            "failed": 0,
-            "http_statuses": {},
-        }
-        if not settings.cron_sync_token:
-            sync_report["configuration_error"] = "CRON_SYNC_TOKEN is missing; AWS sync was not attempted."
-            print("[AWS SYNC] CRON_SYNC_TOKEN missing; refusing unauthenticated sync.")
-        else:
-            headers = {"X-Sync-Token": settings.cron_sync_token}
-            for l_row in leads_to_sync:
-                sync_report["attempted"] += 1
-                try:
-                    r = httpx.post(
-                        f"{settings.public_base_url.rstrip('/')}/api/sync/lead",
-                        json=l_row,
-                        headers=headers,
-                        timeout=6.0,
-                    )
-                    status_key = str(r.status_code)
-                    sync_report["http_statuses"][status_key] = (
-                        sync_report["http_statuses"].get(status_key, 0) + 1
-                    )
-                    if r.status_code < 400:
-                        sync_report["synced"] += 1
-                    else:
-                        sync_report["failed"] += 1
-                        print(f"[AWS SYNC] API rejected one eligible lead: HTTP {r.status_code}.")
-                except Exception as exc:
-                    sync_report["failed"] += 1
-                    print(f"[AWS SYNC] Request failed for one eligible lead: {type(exc).__name__}.")
-        if not leads_to_sync:
-            print("[AWS SYNC] No leads in ready_to_send/sent state; nothing was eligible.")
+        sync_report = sync_leads_to_aws(
+            leads_to_sync, settings.public_base_url, settings.cron_sync_token
+        )
         report["aws_sync"] = sync_report
         report["aws_leads_synced"] = sync_report["synced"]
     else:

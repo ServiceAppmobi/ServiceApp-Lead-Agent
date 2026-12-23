@@ -92,6 +92,42 @@ def disable_search_backend(name: str) -> None:
 _DDG_CONSECUTIVE_FAILURES = 0
 _BING_CONSECUTIVE_FAILURES = 0
 
+_QUERY_STOPWORDS = frozenset({
+    "preciso", "procuro", "quem", "indica", "indicacao", "indicação",
+    "alguem", "alguém", "contato", "email", "orcamento", "orçamento",
+    "whatsapp", "perto", "atendimento", "urgente", "hoje", "agora",
+    "site", "facebook", "threads", "instagram", "google", "news",
+})
+
+
+def _query_terms(query: str) -> List[str]:
+    cleaned = re.sub(r"site:\S+", " ", query.lower())
+    cleaned = re.sub(r"after:\S+", " ", cleaned)
+    words = re.findall(r"[a-zà-ÿ]{4,}", cleaned)
+    return [w for w in dict.fromkeys(words) if w not in _QUERY_STOPWORDS]
+
+
+def _filter_relevant_hits(query: str, hits: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Drop search hits that share no significant term with the query.
+
+    Bing HTML from GitHub Actions IPs ignores pt-BR/site: constraints and
+    returns unrelated results (e.g. pizza delivery for an electrician
+    query, verified 23 Dec 2026). Those garbage hits reset the DDG/Bing
+    circuit breakers and wasted provider website fetches, so a hit must
+    mention at least one query term (service or city) to count.
+    """
+    terms = _query_terms(query)
+    if not terms or not hits:
+        return hits
+    relevant = []
+    for hit in hits:
+        haystack = " ".join(
+            str(hit.get(key) or "") for key in ("title", "snippet", "url")
+        ).lower()
+        if any(term in haystack for term in terms):
+            relevant.append(hit)
+    return relevant
+
 
 def _bing_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """Free Bing HTML fallback (no key) when DDG/Brave/Serper are dead."""
@@ -122,6 +158,7 @@ def _bing_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
             results.append({"url": url, "title": title, "snippet": snippet, "post_date": ""})
         if len(results) >= max_results:
             break
+    results = _filter_relevant_hits(query, results)
     if results:
         _BING_CONSECUTIVE_FAILURES = 0
     else:
@@ -171,6 +208,7 @@ def _ddg_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
             results.append({"url": url, "title": title, "snippet": snippet, "post_date": ""})
         if len(results) >= max_results:
             break
+    results = _filter_relevant_hits(query, results)
     if results:
         _DDG_CONSECUTIVE_FAILURES = 0
         return results
@@ -421,6 +459,40 @@ def verify_email_mx(email: str) -> bool:
     return result
 
 
+def _google_news_rss_search(query: str, max_results: int = 20) -> List[Dict[str, str]]:
+    """Free Google News RSS search (no key). Unlike Bing/DDG HTML from
+    Actions IPs, site:facebook.com queries here return real Brazilian
+    posts, whose titles often carry a public provider e-mail."""
+    import xml.etree.ElementTree as ET
+    from urllib.parse import quote as _quote
+
+    rss_query = re.sub(r"\s*after:\d{4}-\d{2}-\d{2}\b", "", query)
+    url = (
+        "https://news.google.com/rss/search?q=" + _quote(rss_query)
+        + "&hl=pt-BR&gl=BR&ceid=BR:pt-419"
+    )
+    try:
+        resp = httpx.get(
+            url, headers={"User-Agent": "ServiceAppLeadAgent/0.2"},
+            timeout=6.0, follow_redirects=True,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.text)
+    except Exception:
+        return []
+    hits: List[Dict[str, str]] = []
+    for item in root.findall(".//item"):
+        title = html_lib.unescape(
+            re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))
+        ).strip()
+        link = (item.findtext("link", default="") or "").strip()
+        if title and link:
+            hits.append({"url": link, "title": title, "snippet": "", "post_date": ""})
+        if len(hits) >= max_results:
+            break
+    return _filter_relevant_hits(query, hits)
+
+
 def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """One bounded web search: Brave, else Serper, else free DuckDuckGo.
 
@@ -475,7 +547,10 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
                 ]
         except Exception:
             pass
-    return _ddg_html_search(query, max_results=max_results)
+    hits = _ddg_html_search(query, max_results=max_results)
+    if hits:
+        return hits
+    return _google_news_rss_search(query, max_results=max_results * 3)
 
 
 def _neighbouring_cities(lead: Dict[str, Any], limit: int = 2) -> List[str]:

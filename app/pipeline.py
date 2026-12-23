@@ -99,6 +99,12 @@ def _run_cycle_once(
     ):
         if not enabled:
             continue
+        if source == "Free Web" and crawl_public_web:
+            # Same backend and overlapping queries as Public web search;
+            # running both doubles dead-backend query volume per ring.
+            print("[pipeline] skipping Free Web: Public web search already covers it")
+            summary["crawl_sources"][source] = 0
+            continue
         if deadline is not None and time.monotonic() > deadline - 480:
             print(f"[pipeline] reserving last 8min for clean/send; skipping {source}")
             summary["crawl_sources"][source] = 0
