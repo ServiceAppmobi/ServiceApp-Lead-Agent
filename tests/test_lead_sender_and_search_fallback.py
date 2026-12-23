@@ -25,7 +25,7 @@ def _reset_search_backends():
 
 def test_lead_sender_ignores_env_secret(monkeypatch):
     monkeypatch.setenv("LEAD_EMAIL_FROM", "ServiceApp <office@serviceapp.mobi>")
-    assert _lead_email_from() == "ServiceApp <new.lead@serviceapp.mobi>"
+    assert _lead_email_from() == "Pawel da ServiceApp <new.lead@serviceapp.mobi>"
     monkeypatch.setenv("LEAD_EMAIL_FROM", "Promo <promo@other.example>")
     assert _lead_email_from() == LEAD_EMAIL_FROM
 
@@ -36,6 +36,7 @@ def test_lead_sender_forced_on_settings_construction():
 
 
 def test_max_daily_emails_secret_50_caps_at_20(monkeypatch):
+    monkeypatch.setenv("EMAIL_WARMUP_START_DATE", "2026-01-01")  # warmup skończony
     monkeypatch.setenv("MAX_DAILY_EMAILS", "50")
     assert _max_daily_emails() == 20
     monkeypatch.setenv("MAX_DAILY_EMAILS", "not-a-number")

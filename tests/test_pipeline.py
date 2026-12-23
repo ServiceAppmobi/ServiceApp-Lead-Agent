@@ -23,6 +23,7 @@ def test_full_sao_paulo_5_professions_pipeline(monkeypatch) -> None:
     # Testujemy produkcyjny wariant śledzonych linków niezależnie od env CI.
     monkeypatch.setattr(settings, "public_base_url", "https://leads.serviceapp.mobi")
     monkeypatch.setattr(settings, "stripe_secret_key", "")
+    monkeypatch.setattr(settings, "max_daily_emails", 20)  # poza warmupem 5/dzień
     db = _make_temp_db()
     result = run_full_cycle(db, load_demo=True, crawl_reddit=False)
 
@@ -51,10 +52,11 @@ def test_full_sao_paulo_5_professions_pipeline(monkeypatch) -> None:
     assert len(emails) == len(result["emails_sent"])
     for e in emails:
         assert f"https://leads.serviceapp.mobi/track/click/{e['email_id']}" in e["html_body"]
-        assert "target=download" in e["html_body"]
+        assert "target=buy" in e["html_body"]  # krok 1: tylko zakup kontaktu
         assert "127.0.0.1" not in e["html_body"]
         assert "Descadastrar" in e["html_body"] or "descadastrar" in e["html_body"]
-        assert "BAIXAR SERVICEAPP" in e["html_body"]
+        # Krok 1 celowo bez przycisku pobrania (deliverability); tylko zakup kontaktu.
+        assert "BAIXAR SERVICEAPP" not in e["html_body"]
         assert "COMPRAR DADOS DE CONTATO" in e["html_body"]
 
 
@@ -91,7 +93,9 @@ def test_test_email_download_link_skips_click_tracking(monkeypatch) -> None:
     )
 
     assert "https://leads.serviceapp.mobi/track/click/eml_test_gh" not in html_body
-    assert "https://mobile.serviceapp.mobi/?ref=lead_sp_test1&pid=prov_test_owner" in html_body
+    # Krok 1: jedyny CTA to zakup kontaktu, bez śledzenia i bez przycisku pobrania.
+    assert "https://mobile.serviceapp.mobi/?ref=lead_sp_test1&action=buy&pid=prov_test_owner" in html_body
+    assert "BAIXAR SERVICEAPP" not in html_body
 
 
 def test_english_expat_language_priority() -> None:
@@ -139,9 +143,12 @@ def test_3_email_followup_sequence_stops_on_click() -> None:
     assert f4["followups_sent"] == 0
 
 
-def test_fastapi_routes_redirect_to_mobile_serviceapp_and_checkout() -> None:
+def test_fastapi_routes_redirect_to_mobile_serviceapp_and_checkout(monkeypatch) -> None:
     from fastapi.testclient import TestClient
     import app.main as main_mod
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "max_daily_emails", 20)  # poza warmupem 5/dzień
 
     main_mod.db = _make_temp_db()
     client = TestClient(main_mod.app, headers={"X-Admin-Token": "test_admin_token"})
@@ -483,6 +490,7 @@ def test_gemini_search_expands_queries_and_keeps_only_verified_requests(monkeypa
     )
     monkeypatch.setitem(sys.modules, "google", fake_google)
     monkeypatch.setattr(settings, "gemini_api_key", "test-key")
+    monkeypatch.setattr(settings, "enable_gemini_discovery", True)  # domyślnie OFF (hangfix)
 
     db = _make_temp_db()
     inserted = crawl_gemini_google_search_saopaulo(db)
@@ -631,7 +639,8 @@ def test_source_duplicates_and_http_errors_are_reported(monkeypatch) -> None:
     blocked = CrawlStats()
     assert crawl_bluesky_saopaulo(db, stats=blocked) == []
     assert blocked.http_statuses["403"] == blocked.requests
-    assert blocked.errors == ["Bluesky: HTTP 403"]
+    assert blocked.errors[0] == "Bluesky: HTTP 403"
+    assert any("circuit-open" in e for e in blocked.errors[1:])
 
 
 def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> None:
@@ -687,7 +696,7 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
         inserted = crawl_public_web_requests(db, stats=stats)
         # One query per profession plus the site:facebook.com queries.
         assert len(calls) == len(PROFESSIONS) + len(_facebook_search_queries("x"))
-        assert sum("site:facebook.com" in call for call in calls) == 4
+        assert sum("site:facebook.com" in call for call in calls) == len(_facebook_search_queries("x")) == 8
         # "2 days ago" is a usable relative date, so both genuine requests pass.
         assert len(inserted) == 2
         assert "stale_or_undated" not in stats.rejections
@@ -701,21 +710,24 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
         settings.serper_api_key = previous_serper
 
 
-def test_public_web_search_fails_explicitly_without_api_key(monkeypatch) -> None:
-    from app.config import settings
-    from app.modules.crawler import CrawlStats, crawl_public_web_requests
+def test_public_web_search_falls_back_to_duckduckgo_without_api_key(monkeypatch) -> None:
+    from app.config import PROFESSIONS, settings
+    from app.modules.crawler import CrawlStats, _facebook_search_queries, crawl_public_web_requests
 
     previous_brave = settings.brave_search_api_key
     previous_serper = settings.serper_api_key
     settings.brave_search_api_key = ""
     settings.serper_api_key = ""
+    monkeypatch.setattr(
+        "app.modules.crawler._ddg_html_search",
+        lambda query, max_results=8: [],
+    )
     try:
         stats = CrawlStats()
         assert crawl_public_web_requests(_make_temp_db(), stats=stats) == []
-        assert stats.requests == 0
-        assert stats.errors == [
-            "Public web search: configure BRAVE_SEARCH_API_KEY or SERPER_API_KEY"
-        ]
+        # Bez płatnego klucza źródło nie gaśnie: zapytania idą przez DuckDuckGo.
+        assert stats.requests == len(PROFESSIONS) + len(_facebook_search_queries("x"))
+        assert not any("configure BRAVE" in e for e in stats.errors)
     finally:
         settings.brave_search_api_key = previous_brave
         settings.serper_api_key = previous_serper
@@ -1448,7 +1460,7 @@ def test_undated_fresh_source_result_kept_at_lower_confidence(monkeypatch) -> No
     assert 0.65 <= lead["confidence"] <= 0.70
 
 
-def test_located_lead_passes_at_065_confidence() -> None:
+def test_located_lead_passes_at_055_confidence() -> None:
     from app.modules.verifier import verify_lead
 
     db = _make_temp_db()
@@ -1464,7 +1476,8 @@ def test_located_lead_passes_at_065_confidence() -> None:
         "author_url": "",
     }
     assert verify_lead(db, lead) == (True, "ok")
-    assert verify_lead(db, {**lead, "confidence": 0.60})[0] is False
+    assert verify_lead(db, {**lead, "confidence": 0.60}) == (True, "ok")
+    assert verify_lead(db, {**lead, "confidence": 0.50})[0] is False
 
 
 def test_matcher_uses_neighbouring_cities_within_25_km() -> None:
@@ -1688,4 +1701,4 @@ def test_lead_offers_sent_from_new_lead_address(monkeypatch) -> None:
     )
     assert mode == "resend"
     assert "new.lead@serviceapp.mobi" in captured["from"]
-    assert "new.lead@serviceapp.mobi" in captured["reply_to"]
+    assert captured["reply_to"] == "office@serviceapp.mobi"
