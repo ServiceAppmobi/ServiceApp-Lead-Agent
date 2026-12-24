@@ -362,7 +362,7 @@ def _search_web_with_ddg_fallback(
         if hits or not search_backend_disabled("Brave"):
             return hits, "Brave", False
         paid_failed = True
-    elif not search_backend_disabled("BraveHTML"):
+    if not search_backend_disabled("BraveHTML"):
         hits = _search_brave_html_web(query, max_results=max_results, stats=stats)
         if hits:
             return hits, "BraveHTML", False

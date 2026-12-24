@@ -87,6 +87,13 @@ def disable_search_backend(name: str) -> None:
     _DISABLED_SEARCH_BACKENDS.add(name)
 
 
+def reset_search_backends() -> None:
+    """Clear circuit-breaker state (tests; one cron process = one run)."""
+    global _BRAVE_HTML_CONSECUTIVE_FAILURES
+    _DISABLED_SEARCH_BACKENDS.clear()
+    _BRAVE_HTML_CONSECUTIVE_FAILURES = 0
+
+
 _DDG_CONSECUTIVE_FAILURES = 0
 _BING_CONSECUTIVE_FAILURES = 0
 
