@@ -28,6 +28,7 @@ from app.modules.provider_discovery import (
     discover_providers_gemini_saopaulo,
 )
 from app.modules.email_verification import sync_resend_delivery_statuses
+from app.modules import learning
 from app.modules.sender import send_lead_email
 from app.modules.twilio_notifier import send_twilio_alert
 from app.modules.verifier import verify_lead, verify_provider_can_receive
@@ -87,7 +88,11 @@ def _run_cycle_once(
         found = crawl_demo_sao_paulo_batch(db)
         crawled_ids.extend(found)
         summary["crawl_sources"]["Demo"] = len(found)
-    for enabled, source, crawler in (
+        demo_stats = CrawlStats(fetched=len(found), candidates=len(found),
+                                inserted=len(found))
+        source_stats["Demo"] = demo_stats
+        raw_sources.update((raw_id, "Demo") for raw_id in found)
+    crawler_plan = [
         (crawl_gemini_search, "Gemini Google Search", crawl_gemini_google_search_saopaulo),
         (crawl_google_news_rss, "Google News RSS", crawl_google_news_rss_saopaulo),
         (crawl_google_news_rss, "Bing News RSS", crawl_bing_news_rss_saopaulo),
@@ -96,7 +101,22 @@ def _run_cycle_once(
         (crawl_reddit, "Reddit", crawl_public_reddit_saopaulo),
         (crawl_public_web, "Public web search", crawl_public_web_requests),
         (crawl_free_web, "Free Web", crawl_free_web_saopaulo),
-    ):
+    ]
+    # Learning loop: kolejność wg wag yielda 28d (downweight zero-yield,
+    # upweight konwertujących). Żadne źródło nie jest usuwane; co 4.
+    # przebieg kolejność odwrócona (eksploracja >=25%).
+    weights = learning.source_weights(db)
+    enabled_sources = [source for enabled, source, _ in crawler_plan if enabled]
+    ordered_sources, exploration = learning.order_sources(
+        enabled_sources, weights, learning.run_index(db))
+    summary["learning_source_order"] = ordered_sources
+    summary["learning_exploration_run"] = exploration
+    summary["learning_source_weights"] = weights
+    print(f"[learning] source order={ordered_sources} weights={weights} "
+          f"exploration={exploration}")
+    rank = {source: i for i, source in enumerate(ordered_sources)}
+    crawler_plan.sort(key=lambda item: rank.get(item[1], len(rank)))
+    for enabled, source, crawler in crawler_plan:
         if not enabled:
             continue
         if source == "Free Web" and crawl_public_web:
@@ -220,7 +240,9 @@ def _run_cycle_once(
                     summary["emails_skipped_verification"] += 1
                 if prov_reason in (
                     "global_daily_limit_reached",
-                ) or prov_reason.startswith("outside_local_send_window"):
+                ) or prov_reason.startswith(
+                    ("outside_local_send_window", "learning_reputation_pause")
+                ):
                     break
                 continue
 
@@ -250,10 +272,20 @@ def _run_cycle_once(
 
         if sent_for_lead > 0:
             db.execute("UPDATE leads SET status = 'sent' WHERE lead_id = ?", (lead["lead_id"],))
+            if stats is not None:
+                stats.offers_sent += sent_for_lead
 
     summary["crawl_diagnostics"] = {
         source: asdict(stats) for source, stats in source_stats.items()
     }
+    # Learning loop: persystuj yield/baseline/adaptacje w bazie stanu
+    # (actions/cache), dziennik adaptacji z powodem i liczbami.
+    try:
+        summary["learning"] = learning.record_run(
+            db, summary, region=ACTIVE_REGION.key, dry_run=settings.dry_run)
+    except Exception as exc:  # learning nigdy nie blokuje wysyłki ofert
+        print(f"[learning] record_run failed: {type(exc).__name__}: {exc}")
+        summary["learning"] = {"error": f"{type(exc).__name__}: {exc}"}
     return summary
 
 

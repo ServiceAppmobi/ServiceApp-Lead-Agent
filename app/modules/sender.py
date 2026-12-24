@@ -5,6 +5,7 @@ import hashlib
 import os
 import re
 import smtplib
+import time
 import uuid
 from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
@@ -29,6 +30,45 @@ BRAND_FOOTER = "#F4F7FB"
 
 LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "serviceapp_logo.jpg"
 LOGO_CID = "serviceapp-logo"
+
+# --- Guardraile reputacji domeny (learning loop, 24.12.2026) ---
+LIST_UNSUBSCRIBE = "<mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp>"
+_last_dispatch_monotonic: Optional[float] = None
+
+
+def assert_list_unsubscribe(headers: Dict[str, Any]) -> None:
+    """Twardy warunek wysyłki: nagłówek List-Unsubscribe musi istnieć.
+    Brak = błąd programisty, wysyłka jest zatrzymywana, nie 'naprawiana'
+    po cichu."""
+    value = ""
+    for key, val in (headers or {}).items():
+        if key.lower() == "list-unsubscribe":
+            value = str(val or "")
+    if "mailto:" not in value and "https://" not in value:
+        raise RuntimeError(
+            "List-Unsubscribe header missing/invalid; refusing to send "
+            "(domain reputation guardrail)"
+        )
+
+
+def _send_spacing_seconds() -> float:
+    try:
+        return max(0.0, float(os.getenv("LEAD_SEND_SPACING_SECONDS", "15")))
+    except ValueError:
+        return 15.0
+
+
+def _respect_send_spacing() -> None:
+    """Minimalny odstęp między realnymi wysyłkami (rate limit/spacing)."""
+    global _last_dispatch_monotonic
+    spacing = _send_spacing_seconds()
+    now = time.monotonic()
+    if spacing > 0 and _last_dispatch_monotonic is not None:
+        wait = spacing - (now - _last_dispatch_monotonic)
+        if wait > 0:
+            time.sleep(wait)
+            now = time.monotonic()
+    _last_dispatch_monotonic = now
 
 
 def _load_logo_bytes() -> Optional[bytes]:
@@ -512,6 +552,8 @@ def _dispatch_outlook_smtp(to_email: str, subject: str, html_body: str, from_add
     msg["Subject"] = subject
     msg["From"] = from_address or settings.email_from
     msg["Reply-To"] = os.getenv("EMAIL_REPLY_TO","office@serviceapp.mobi")
+    msg["List-Unsubscribe"] = LIST_UNSUBSCRIBE
+    assert_list_unsubscribe({"List-Unsubscribe": msg["List-Unsubscribe"]})
     msg["To"] = to_email
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(text_body or _plain_text(html_body), "plain", "utf-8"))
@@ -550,7 +592,7 @@ def _dispatch_email_with_id(
             "from": from_address or settings.email_from,
             "reply_to": os.getenv("EMAIL_REPLY_TO","office@serviceapp.mobi"),
             "text": _plain_text(html_body),
-            "headers": {"List-Unsubscribe": "<mailto:office@serviceapp.mobi?subject=Descadastrar%20ServiceApp>"},
+            "headers": {"List-Unsubscribe": LIST_UNSUBSCRIBE},
             "to": [to_email],
             "subject": subject,
             "html": html_body,
@@ -564,6 +606,8 @@ def _dispatch_email_with_id(
                     "content_id": LOGO_CID,
                 }
             ]
+        assert_list_unsubscribe(payload["headers"])
+        _respect_send_spacing()
         resp = httpx.post(
             "https://api.resend.com/emails",
             headers={"Authorization": f"Bearer {settings.resend_api_key}"},
@@ -580,6 +624,7 @@ def _dispatch_email_with_id(
         return "resend", message_id
 
     if settings.smtp_username and settings.smtp_password:
+        _respect_send_spacing()
         return _dispatch_outlook_smtp(to_email, subject, html_body, from_address=from_address), ""
 
     return "dry_run_no_mail_credentials", ""
@@ -597,6 +642,24 @@ def send_lead_email(
     # znalezionych on-demand): suppression list + składnia/MX/SMTP probe.
     # Adres odrzucony tutaj nie trafia do sent_emails, nie zużywa limitu
     # dziennego i nie dostaje kolejnych maili z sekwencji.
+    # Learning loop: pauza reputacji zatrzymuje też follow-upy (nie tylko
+    # nowe oferty przez verifier). Dry-run nie wysyła, więc nie pauzuje.
+    if not settings.dry_run:
+        from app.modules import learning
+
+        state = learning.reputation_state(db)
+        if state["paused"]:
+            return {
+                "email_id": "", "lead_id": lead["lead_id"],
+                "provider_id": provider["provider_id"],
+                "provider_email": provider["email"],
+                "sequence_step": step, "subject_version": "", "subject": "",
+                "delivery_mode": "skipped_reputation_pause",
+                "skipped": True,
+                "skip_reason": "learning_reputation_pause:"
+                + "; ".join(state["reasons"]),
+                "verification": {},
+            }
     allowed, verification = pre_send_check(
         db, provider["email"], lead_id=lead["lead_id"],
         provider_id=provider["provider_id"],

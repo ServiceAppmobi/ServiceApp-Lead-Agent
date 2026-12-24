@@ -16,3 +16,6 @@ storage/
 
 # macOS
 .DS_Store
+
+# Learning loop journal export (state, cached in Actions)
+learning_journal*.md

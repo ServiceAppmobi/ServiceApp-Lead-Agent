@@ -45,6 +45,8 @@ class CrawlStats:
     inserted: int = 0
     duplicates: int = 0
     approved_leads: int = 0
+    offers_sent: int = 0  # oferty wysłane dla leadów z tego źródła (learning)
+    by_query: Dict[str, Dict[str, int]] = field(default_factory=dict)
     lead_rejections: Dict[str, int] = field(default_factory=dict)
     http_statuses: Dict[str, int] = field(default_factory=dict)
     rejections: Dict[str, int] = field(default_factory=dict)
@@ -57,6 +59,14 @@ class CrawlStats:
 
     def reject(self, reason: str) -> None:
         self.rejections[reason] = self.rejections.get(reason, 0) + 1
+
+    def record_query(self, query: str, raw: int, kept: int) -> None:
+        """Yield per zapytanie dla learning loopa (klucz = szablon zapytania)."""
+        from app.modules.learning import query_key
+
+        counts = self.by_query.setdefault(query_key(query), {"raw": 0, "kept": 0})
+        counts["raw"] += int(raw)
+        counts["kept"] += int(kept)
 
     def error(self, message: str) -> None:
         if message not in self.errors:
@@ -517,10 +527,12 @@ def crawl_public_web_requests(
                 "author_url": hit.get("url") or "",
                 "language": "pt",
             })
+        before = len(inserted_ids)
         inserted_ids.extend(_ingest_search_items(
             db, items, f"Public web {backend} {slug}", stats,
             max_results_per_query, max_age_days, allow_undated=True,
         ))
+        stats.record_query(query, raw=len(hits), kept=len(inserted_ids) - before)
     return inserted_ids
 
 
@@ -1124,6 +1136,7 @@ def crawl_google_news_rss_saopaulo(
 
         items = root.findall(".//item")
         stats.fetched += len(items)
+        query_raw, query_kept_before = len(items), len(inserted_ids)
         # RSS returns up to 100 items in relevance order, stale posts
         # first (a 2017 post headed the list on 23 Dec 2026). Evaluating
         # only the first 20 discarded fresh requests deeper in the feed,
@@ -1176,6 +1189,7 @@ def crawl_google_news_rss_saopaulo(
             raw_id = _ingest_candidate(db, post, stats)
             if raw_id:
                 inserted_ids.append(raw_id)
+        stats.record_query(q, raw=query_raw, kept=len(inserted_ids) - query_kept_before)
 
     return inserted_ids
 
@@ -1212,6 +1226,7 @@ def crawl_bing_news_rss_saopaulo(
             continue
         items = root.findall(".//item")
         stats.fetched += len(items)
+        query_raw, query_kept_before = len(items), len(inserted_ids)
         for item in items[:20]:
             title = html_lib.unescape(re.sub(r"<[^>]+>", " ", item.findtext("title", default=""))).strip()
             link = (item.findtext("link", default="") or "").strip()
@@ -1238,6 +1253,7 @@ def crawl_bing_news_rss_saopaulo(
             ), stats)
             if raw_id:
                 inserted_ids.append(raw_id)
+        stats.record_query(q, raw=query_raw, kept=len(inserted_ids) - query_kept_before)
     return inserted_ids
 
 

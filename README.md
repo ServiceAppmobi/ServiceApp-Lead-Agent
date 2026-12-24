@@ -134,3 +134,32 @@ w `.env.example`.
   fallback.
 - Set `AI_TEXT_PROVIDER=gemini` to disable the Chinese provider.
   `DEEPSEEK_API_KEY`; the workflow must pass them as env vars.
+
+## Learning loop i ochrona reputacji domeny (2026-12-24)
+
+Agent uczy się z wyników przebiegów (`app/modules/learning.py`), w twardych
+granicach: warmup 10/dzień/region od 2026-12-24 (+5/tydzień, max 20),
+nadawca `new.lead@serviceapp.mobi`, R$30, max 3 usługodawców/lead, adresy
+osobiste dozwolone. Adaptacja nigdy nie podnosi capów i nigdy nie wysyła na
+suppression/bounce/complaint.
+
+- **Persystencja**: tabele `learning_runs`, `learning_source_yield`
+  (raw/kept/inserted/approved/offers per źródło i per szablon zapytania),
+  `learning_weights`, `learning_journal` w tej samej bazie SQLite, którą
+  workflow przywraca przez `actions/cache`; dziennik eksportowany do
+  `learning_journal.md` (Rio: `learning_journal_rio_de_janeiro.md`).
+- **Wyniki**: sends/bounces/complaints/opens/clicks z `sent_emails` +
+  `email_delivery_events` (polling/webhook Resend), płatności = leady
+  `sold`; replies = `unavailable` (brak źródła danych). Baseline 7d vs
+  poprzednie 7d i 28d w sekcji raportu (`weekly_learning_report`).
+- **Adaptacja**: wagi źródeł/zapytań 0.2–2.0 z yielda 28d (zero yield przy
+  raw>=50 → downweight 0.3; konwertujące → upweight), kolejność crawlerów
+  wg wag, co 4. przebieg kolejność odwrócona (eksploracja >=25%, żadne
+  źródło nie jest usuwane). Każda zmiana wagi/stanu reputacji trafia do
+  dziennika z powodem i liczbami.
+- **Guardraile reputacji**: >=1 complaint w 7d albo bounce >20% przy
+  >=20 wysyłkach/7d → pauza wysyłki (też follow-upów); bounce >10% przy
+  >=10 wysyłkach/7d → cap dzienny /2 i ścisła weryfikacja (adres
+  `unverified` odrzucany). `List-Unsubscribe` wymagany i asertowany przed
+  wysyłką (Resend i SMTP), minimalny odstęp wysyłek
+  `LEAD_SEND_SPACING_SECONDS` (domyślnie 15).

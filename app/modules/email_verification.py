@@ -818,6 +818,19 @@ def pre_send_check(
 ) -> Tuple[bool, VerificationResult]:
     """Bramka przed wysyłką. Loguje powód pominięcia do raportu dziennego."""
     result = verify_email_address(db, email)
+    if result.status == "unverified":
+        # Learning loop: przy podwyższonym bounce rate (slow/pause)
+        # zaostrzamy weryfikację — 'unverified' (np. zablokowany port 25)
+        # nie przechodzi, dopóki reputacja się nie poprawi.
+        from app.modules import learning
+
+        if learning.reputation_state(db)["strict_verification"]:
+            result = VerificationResult(
+                result.email, "unverified_strict",
+                "strict_verification_bounce_elevated",
+                confidence="none", is_role=result.is_role,
+                detail="learning loop strict mode: unverified address rejected",
+            )
     if not result.allowed and log_skip:
         log_send_skip(db, result.email, result.reason, lead_id, provider_id)
     return result.allowed, result

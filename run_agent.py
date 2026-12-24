@@ -126,6 +126,7 @@ def _run_other_regions(args) -> dict:
             **os.environ,
             "LEAD_AGENT_REGION": region_key,
             "DATABASE_PATH": region_db_path,
+            "LEARNING_JOURNAL_PATH": f"learning_journal_{region_key}.md",
         }
         cmd = [sys.executable, os.path.abspath(__file__), "--region", region_key]
         for flag, enabled in (
