@@ -517,9 +517,13 @@ def _parse_brave_html_results(page: str, max_results: int = 8) -> List[Dict[str,
 def _brave_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
     """Free Brave Search HTML (no API key, no paid credits).
 
-Circuit-broken after 3 consecutive failures / fatal HTTP
-    statuses so a blocked Actions IP falls back to DuckDuckGo/RSS instead
-    of hammering Brave every query. Relevance-filtered like Bing/DDG.
+Circuit-broken only on real failures: fatal HTTP statuses, transport
+    errors, or a block/captcha page. An HTTP 200 that simply returns no
+    (relevant) hits is a healthy answer, NOT a failure — counting it as
+    one disabled BraveHTML for the whole run after 3 narrow queries
+    (24 Dec 2026 production runs, São Paulo 0 offers). Every answer logs
+    its HTTP status so a blocked Actions IP is visible in the run log.
+    Relevance-filtered like Bing/DDG.
     """
     global _BRAVE_HTML_CONSECUTIVE_FAILURES
     if _BRAVE_HTML_CONSECUTIVE_FAILURES >= 3 or search_backend_disabled("BraveHTML"):
@@ -536,18 +540,37 @@ Circuit-broken after 3 consecutive failures / fatal HTTP
             timeout=10.0, follow_redirects=True,
         )
         if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+            print(f"[brave-html] status={resp.status_code} fatal, disabling BraveHTML for this run")
             disable_search_backend("BraveHTML")
             _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
             return []
         resp.raise_for_status()
-    except Exception:
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        print(f"[brave-html] status={status} error={type(exc).__name__}: {exc}")
         _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
         return []
-    hits = _filter_relevant_hits(query, _parse_brave_html_results(resp.text, max_results))
-    if hits:
-        _BRAVE_HTML_CONSECUTIVE_FAILURES = 0
-    else:
+    page = resp.text or ""
+    lowered = page.lower()
+    # Specific block phrases only: a normal Brave page's scripts contain
+    # generic words like "captcha"/"blocked" (verified live 24 Dec 2026).
+    if any(marker in lowered for marker in (
+        "unusual traffic", "verify you are human", "are you a robot",
+        "complete the captcha", "solve the captcha",
+    )) and 'data-type="web"' not in page:
+        print(f"[brave-html] status={resp.status_code} block/captcha page, counting as failure")
         _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
+        if _BRAVE_HTML_CONSECUTIVE_FAILURES >= 3:
+            disable_search_backend("BraveHTML")
+        return []
+    raw_hits = _parse_brave_html_results(page, max_results)
+    hits = _filter_relevant_hits(query, raw_hits)
+    print(
+        f"[brave-html] status={resp.status_code} raw={len(raw_hits)} "
+        f"kept={len(hits)} query={clean_query[:80]!r}"
+    )
+    # HTTP 200 = backend healthy, even with zero relevant hits.
+    _BRAVE_HTML_CONSECUTIVE_FAILURES = 0
     return hits
 
 

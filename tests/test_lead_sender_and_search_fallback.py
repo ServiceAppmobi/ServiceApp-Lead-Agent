@@ -123,3 +123,40 @@ def test_free_web_ingests_ddg_hit_when_brave_html_blocked(monkeypatch, tmp_path)
     inserted = crawler.crawl_free_web_saopaulo(db, stats=stats)
     assert inserted, f"expected DDG fallback to insert, stats={stats}"
     assert stats.inserted >= 1
+
+
+class _HtmlResp:
+    def __init__(self, status_code, text=""):
+        self.status_code = status_code
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+def test_empty_brave_html_200_does_not_trip_circuit_breaker(monkeypatch, capsys):
+    """24 Dec 2026: empty-but-200 answers disabled BraveHTML all run."""
+    provider_discovery.reset_search_backends()
+    monkeypatch.setattr(
+        provider_discovery.httpx, "get",
+        lambda *a, **k: _HtmlResp(200, "<html>no results</html>"),
+    )
+    for _ in range(5):
+        assert provider_discovery._brave_html_search(
+            "preciso eletricista São Paulo"
+        ) == []
+    assert not provider_discovery.search_backend_disabled("BraveHTML")
+    assert provider_discovery._BRAVE_HTML_CONSECUTIVE_FAILURES == 0
+    assert "status=200" in capsys.readouterr().out
+
+
+def test_brave_html_fatal_status_disables_and_logs(monkeypatch, capsys):
+    provider_discovery.reset_search_backends()
+    monkeypatch.setattr(
+        provider_discovery.httpx, "get",
+        lambda *a, **k: _HtmlResp(429, "too many requests"),
+    )
+    assert provider_discovery._brave_html_search("eletricista São Paulo") == []
+    assert provider_discovery.search_backend_disabled("BraveHTML")
+    assert "status=429" in capsys.readouterr().out
