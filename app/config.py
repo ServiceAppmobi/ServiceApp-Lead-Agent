@@ -879,8 +879,6 @@ class Settings:
     # Cheap Chinese text AI for public/non-personal classification (default
     # when a key is present, Gemini fallback). Gemini stays for
     # Google-Search-grounded discovery. See app/ai_provider.py.
-    qwen_api_key: str = os.getenv("QWEN_API_KEY", "").strip()
-    qwen_model: str = os.getenv("QWEN_MODEL", "qwen-flash").strip()
     deepseek_api_key: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
     deepseek_model: str = os.getenv("DEEPSEEK_MODEL", "deepseek-chat").strip()
     # Wysyłka maili: resend (masz już podpięty) | outlook_smtp (Twoja skrzynka Outlook)
@@ -949,11 +947,10 @@ class Settings:
     cron_sync_token: str = os.getenv("CRON_SYNC_TOKEN", "").strip()
     # Required token for private administrative API routes; never expose this publicly.
     admin_api_token: str = os.getenv("ADMIN_API_TOKEN", "").strip()
-    # Optional free/freemium search APIs (Reddit OAuth, Brave Search, Serper.dev)
+    # Optional search APIs (Reddit OAuth, Brave Search); free Brave HTML needs no key
     reddit_client_id: str = os.getenv("REDDIT_CLIENT_ID", "").strip()
     reddit_client_secret: str = os.getenv("REDDIT_CLIENT_SECRET", "").strip()
     brave_search_api_key: str = os.getenv("BRAVE_SEARCH_API_KEY", "").strip()
-    serper_api_key: str = os.getenv("SERPER_API_KEY", "").strip()
     database_path: str = os.getenv(
         "DATABASE_PATH", f"./{ACTIVE_REGION.database_filename}"
     )

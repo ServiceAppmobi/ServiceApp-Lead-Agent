@@ -3,8 +3,8 @@
 - Lead-offer sender is forced to new.lead@serviceapp.mobi, whatever the
   LEAD_EMAIL_FROM secret/env says.
 - MAX_DAILY_EMAILS=50 (secret or old workflow default) still caps at 20.
-- A dead Serper key (HTTP 400, no credits) is circuit-broken and web
-  search falls back to free DuckDuckGo instead of returning zero hits.
+- Blocked free Brave HTML is circuit-broken and web search falls back
+  to DuckDuckGo instead of returning zero hits.
 """
 from __future__ import annotations
 
@@ -53,14 +53,14 @@ class _Resp:
         return self._payload
 
 
-def test_dead_serper_falls_back_to_duckduckgo(monkeypatch):
+def test_blocked_brave_html_falls_back_to_duckduckgo(monkeypatch):
     monkeypatch.setattr(settings, "brave_search_api_key", "")
-    monkeypatch.setattr(settings, "serper_api_key", "dead-key-no-credits")
-    calls = {"serper": 0, "ddg": 0}
+    calls = {"brave_html": 0, "ddg": 0}
 
-    def fake_post(url, **kwargs):
-        calls["serper"] += 1
-        return _Resp(400, {"message": "Not enough credits"})
+    def fake_brave_html(query, max_results=8):
+        calls["brave_html"] += 1
+        provider_discovery.disable_search_backend("BraveHTML")
+        return []
 
     def fake_ddg(query, max_results=8):
         calls["ddg"] += 1
@@ -72,7 +72,7 @@ def test_dead_serper_falls_back_to_duckduckgo(monkeypatch):
             "post_date": "",
         }]
 
-    monkeypatch.setattr(crawler.httpx, "post", fake_post)
+    monkeypatch.setattr(crawler, "_brave_html_search", fake_brave_html)
     monkeypatch.setattr(crawler, "_ddg_html_search", fake_ddg)
 
     stats = crawler.CrawlStats()
@@ -82,24 +82,36 @@ def test_dead_serper_falls_back_to_duckduckgo(monkeypatch):
     assert backend == "DuckDuckGo"
     assert paid_failed is True
     assert len(hits) == 1
-    assert provider_discovery.search_backend_disabled("Serper")
+    assert provider_discovery.search_backend_disabled("BraveHTML")
 
-    # Second query must not hit Serper again (circuit breaker).
     hits, backend, paid_failed = crawler._search_web_with_ddg_fallback(
         '"São Paulo" procuro encanador', stats=stats,
     )
-    assert calls["serper"] == 1
+    assert calls["brave_html"] == 1
     assert calls["ddg"] == 2
     assert backend == "DuckDuckGo"
 
 
-def test_free_web_ingests_ddg_hit_when_serper_dead(monkeypatch, tmp_path):
-    monkeypatch.setattr(settings, "brave_search_api_key", "")
-    monkeypatch.setattr(settings, "serper_api_key", "dead-key-no-credits")
-    monkeypatch.setattr(
-        crawler.httpx, "post",
-        lambda url, **kwargs: _Resp(400, {"message": "Not enough credits"}),
+def test_brave_html_parser_extracts_facebook_post():
+    page = (
+        '<div class="snippet" data-pos="1" data-type="web">'
+        '<cite class="snippet-url">https://facebook.com/groups/123/posts/456</cite>'
+        '<div class="title search-snippet-title" title="Preciso de indicação de eletricista"></div>'
+        '<div class="snippet-description">Quem indica em São Paulo?</div></div>'
     )
+    hits = provider_discovery._parse_brave_html_results(page)
+    assert hits and hits[0]["url"] == "https://facebook.com/groups/123/posts/456"
+    assert "eletricista" in hits[0]["title"]
+
+
+def test_free_web_ingests_ddg_hit_when_brave_html_blocked(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "brave_search_api_key", "")
+
+    def fake_brave_html(query, max_results=8):
+        provider_discovery.disable_search_backend("BraveHTML")
+        return []
+
+    monkeypatch.setattr(crawler, "_brave_html_search", fake_brave_html)
     monkeypatch.setattr(crawler, "_ddg_html_search", lambda query, max_results=8: [{
         "url": "https://example.com/post/2",
         "title": "Preciso de eletricista em São Paulo",

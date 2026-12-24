@@ -1,4 +1,4 @@
-"""Cheap text-AI provider (DeepSeek primary, Qwen fallback).
+"""Cheap text-AI provider (DeepSeek only, per Pawel 24 Dec 2026).
 
 Policy (Pawel, 2026-12-16): Chinese AI is the default for public,
 non-personal text tasks (lead classification of public posts) to cut
@@ -15,7 +15,6 @@ import re
 import urllib.request
 from typing import Optional, Tuple
 
-QWEN_BASE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"  # Singapore
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
@@ -30,14 +29,12 @@ def sanitize_for_chinese_ai(text: str) -> str:
 def _providers():
     pref=os.getenv("AI_TEXT_PROVIDER","deepseek").strip().lower()
     if pref=="gemini": return []
-    ds=os.getenv("DEEPSEEK_API_KEY","").strip(); qw=os.getenv("QWEN_API_KEY","").strip()
+    ds=os.getenv("DEEPSEEK_API_KEY","").strip()
     deepseek=("deepseek",os.getenv("DEEPSEEK_BASE_URL",DEEPSEEK_BASE_URL).rstrip("/"),ds,os.getenv("DEEPSEEK_MODEL","deepseek-chat").strip()) if ds else None
-    qwen=("qwen",os.getenv("QWEN_BASE_URL",QWEN_BASE_URL).rstrip("/"),qw,os.getenv("QWEN_MODEL","qwen-flash").strip()) if qw else None
-    order=[qwen,deepseek] if pref=="qwen" else [deepseek,qwen]
-    return [x for x in order if x]
+    return [deepseek] if deepseek else []
 
 def chinese_provider() -> Optional[Tuple[str, str, str, str]]:
-    """(name, base_url, api_key, model) or None. DeepSeek first, then Qwen."""
+    """(name, base_url, api_key, model) or None. DeepSeek only."""
     providers=_providers()
     return providers[0] if providers else None
 
@@ -46,7 +43,7 @@ def chinese_chat_json(system_prompt: str, user_text: str, timeout: float = 15.0)
     """Return (json_text, engine, error). Sanitizes user_text before sending."""
     providers = _providers()
     if not providers:
-        return None, "none", "no DEEPSEEK_API_KEY/QWEN_API_KEY"
+        return None, "none", "no DEEPSEEK_API_KEY"
     last_error = None
     for name, base_url, api_key, model in providers:
         payload = {

@@ -650,14 +650,11 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
     from app.modules.crawler import CrawlStats, crawl_public_web_requests
 
     previous_brave = settings.brave_search_api_key
-    previous_serper = settings.serper_api_key
     settings.brave_search_api_key = ""
-    settings.serper_api_key = "test-serper-key"
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     calls = []
 
-    def fake_post(url, **kwargs):
-        query = kwargs["json"]["q"]
+    def fake_brave_html(query, max_results=8):
         calls.append(query)
         if "site:facebook.com" in query:
             results = []
@@ -666,30 +663,27 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
                 {
                     "title": "Preciso de encanador urgente em Guarulhos",
                     "snippet": "Quem indica profissional para vazamento na pia?",
-                    "link": "https://www.reddit.com/r/saopaulo/comments/public/encanador/",
-                    "date": today,
+                    "url": "https://www.reddit.com/r/saopaulo/comments/public/encanador/",
+                    "post_date": today,
                 },
                 {
                     "title": "Procuro encanador em Guarulhos",
                     "snippet": "Preciso consertar vazamento",
-                    "link": "https://www.reddit.com/r/saopaulo/comments/old/encanador/",
-                    "date": "2 days ago",
+                    "url": "https://www.reddit.com/r/saopaulo/comments/old/encanador/",
+                    "post_date": "2 days ago",
                 },
                 {
                     "title": "Encanador em Guarulhos - solicite orçamento",
                     "snippet": "Atendemos hoje",
-                    "link": "https://www.reddit.com/r/saopaulo/comments/ad/encanador/",
-                    "date": today,
+                    "url": "https://www.reddit.com/r/saopaulo/comments/ad/encanador/",
+                    "post_date": today,
                 },
             ]
         else:
             results = []
-        return SimpleNamespace(
-            status_code=200,
-            json=lambda: {"organic": results},
-        )
+        return results
 
-    monkeypatch.setattr("app.modules.crawler.httpx.post", fake_post)
+    monkeypatch.setattr("app.modules.crawler._brave_html_search", fake_brave_html)
     try:
         db = _make_temp_db()
         stats = CrawlStats()
@@ -704,10 +698,9 @@ def test_public_web_search_indexes_only_fresh_dated_requests(monkeypatch) -> Non
         raw = db.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted[0],))
         assert raw["post_date"] == today
         assert raw["location_city"] == "Guarulhos"
-        assert raw["source"].startswith("Public web Serper encanador")
+        assert raw["source"].startswith("Public web BraveHTML encanador")
     finally:
         settings.brave_search_api_key = previous_brave
-        settings.serper_api_key = previous_serper
 
 
 def test_public_web_search_falls_back_to_duckduckgo_without_api_key(monkeypatch) -> None:
@@ -715,9 +708,12 @@ def test_public_web_search_falls_back_to_duckduckgo_without_api_key(monkeypatch)
     from app.modules.crawler import CrawlStats, _facebook_search_queries, crawl_public_web_requests
 
     previous_brave = settings.brave_search_api_key
-    previous_serper = settings.serper_api_key
     settings.brave_search_api_key = ""
-    settings.serper_api_key = ""
+    from app.modules import provider_discovery as _pd
+    def _blocked_brave(query, max_results=8):
+        _pd.disable_search_backend("BraveHTML")
+        return []
+    monkeypatch.setattr("app.modules.crawler._brave_html_search", _blocked_brave)
     monkeypatch.setattr(
         "app.modules.crawler._ddg_html_search",
         lambda query, max_results=8: [],
@@ -725,12 +721,11 @@ def test_public_web_search_falls_back_to_duckduckgo_without_api_key(monkeypatch)
     try:
         stats = CrawlStats()
         assert crawl_public_web_requests(_make_temp_db(), stats=stats) == []
-        # Bez płatnego klucza źródło nie gaśnie: zapytania idą przez DuckDuckGo.
-        assert stats.requests == len(PROFESSIONS) + len(_facebook_search_queries("x"))
+        # Bez płatnego klucza źródło nie gaśnie: Brave HTML, potem DuckDuckGo.
+        assert stats.requests >= len(PROFESSIONS) + len(_facebook_search_queries("x"))
         assert not any("configure BRAVE" in e for e in stats.errors)
     finally:
         settings.brave_search_api_key = previous_brave
-        settings.serper_api_key = previous_serper
 
 
 def test_gemini_reports_missing_grounding_instead_of_empty_search_results() -> None:
@@ -1261,13 +1256,12 @@ def test_expanded_reddit_crawler_multi_subreddit_and_pullpush_fallback(monkeypat
         settings.reddit_client_secret = prev_csec
 
 
-def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
+def test_threads_crawler_brave_api_and_brave_html_backends(monkeypatch) -> None:
     from datetime import datetime, timezone
     from app.config import settings
     from app.modules.crawler import crawl_threads_saopaulo
 
     prev_brave = settings.brave_search_api_key
-    prev_serper = settings.serper_api_key
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     class RespJSON:
@@ -1282,7 +1276,6 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
         # Part A: Brave Search API
         db_brave = _make_temp_db()
         settings.brave_search_api_key = "test_brave_key"
-        settings.serper_api_key = ""
 
         def fake_brave_get(url, **kwargs):
             return RespJSON(
@@ -1319,41 +1312,35 @@ def test_threads_crawler_brave_and_serper_backends(monkeypatch) -> None:
         assert row_brave["source"].startswith("Threads SP (Brave)")
         assert row_brave["author_name"] == "@joao_sp"
 
-        # Part B: Serper.dev API
-        db_serper = _make_temp_db()
+        # Part B: free Brave HTML (no key)
+        db_brave_html = _make_temp_db()
         settings.brave_search_api_key = ""
-        settings.serper_api_key = "test_serper_key"
 
-        def fake_serper_post(url, **kwargs):
-            return RespJSON(
-                200,
+        def fake_brave_html(query, max_results=8):
+            return [
                 {
-                    "organic": [
-                        {
-                            "title": "Post de @maria_sp no Threads",
-                            "snippet": "Preciso de encanador em Moema, São Paulo hoje urgente!",
-                            "link": "https://www.threads.net/@maria_sp/post/9",
-                            "date": today,
-                        },
-                        {
-                            "title": "Post Rio",
-                            "snippet": "Preciso de encanador no Rio de Janeiro hoje",
-                            "link": "https://www.threads.net/@carioca/post/10",
-                        },
-                    ]
+                    "title": "Post de @maria_sp no Threads",
+                    "snippet": "Preciso de encanador em Moema, São Paulo hoje urgente!",
+                    "url": "https://www.threads.net/@maria_sp/post/9",
+                    "post_date": today,
                 },
-            )
+                {
+                    "title": "Post Rio",
+                    "snippet": "Preciso de encanador no Rio de Janeiro hoje",
+                    "url": "https://www.threads.net/@carioca/post/10",
+                    "post_date": "",
+                },
+            ]
 
-        monkeypatch.setattr("app.modules.crawler.httpx.post", fake_serper_post)
-        inserted_serper = crawl_threads_saopaulo(db_serper, max_age_days=14)
-        assert len(inserted_serper) == 1
-        row_serper = db_serper.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_serper[0],))
-        assert row_serper is not None
-        assert row_serper["source"].startswith("Threads SP (Serper)")
-        assert row_serper["author_name"] == "@maria_sp"
+        monkeypatch.setattr("app.modules.crawler._brave_html_search", fake_brave_html)
+        inserted_brave_html = crawl_threads_saopaulo(db_brave_html, max_age_days=14)
+        assert len(inserted_brave_html) == 1
+        row_brave_html = db_brave_html.fetch_one("SELECT * FROM raw_posts WHERE id = ?", (inserted_brave_html[0],))
+        assert row_brave_html is not None
+        assert row_brave_html["source"].startswith("Threads SP (BraveHTML)")
+        assert row_brave_html["author_name"] == "@maria_sp"
     finally:
         settings.brave_search_api_key = prev_brave
-        settings.serper_api_key = prev_serper
 
 
 def test_cleaner_recognizes_sp_abbreviation_and_rejects_company_ads() -> None:
@@ -1566,7 +1553,6 @@ def test_on_demand_provider_search_saves_mx_verified_provider(monkeypatch) -> No
 
     monkeypatch.setattr(settings, "gemini_api_key", "")
     monkeypatch.setattr(settings, "brave_search_api_key", "")
-    monkeypatch.setattr(settings, "serper_api_key", "")
     queries = []
 
     def fake_search(query, max_results=8):
@@ -1671,10 +1657,7 @@ def test_scheduled_run_enables_free_and_public_web(monkeypatch) -> None:
         reddit=True, public_web_search=None, free_web=None,
     )
     monkeypatch.setattr(settings, "brave_search_api_key", "")
-    monkeypatch.setattr(settings, "serper_api_key", "")
-    # Free web needs no key; public web stays off without Brave/Serper.
-    assert _resolve_crawler_flags(scheduled) == (False, True)
-    monkeypatch.setattr(settings, "serper_api_key", "test-key")
+    # Free Brave HTML needs no key: both turn on in scheduled runs.
     assert _resolve_crawler_flags(scheduled) == (True, True)
     # Explicit opt-outs win.
     scheduled.public_web_search = False

@@ -72,11 +72,9 @@ def fetch_public_email_from_website(website_url: str, timeout: float = 5.0) -> O
     return None
 
 
-# Circuit breaker dla płatnych backendów wyszukiwania (Brave/Serper).
-# 14.12.2026 Serper zwracał HTTP 400 (brak kredytów) na KAŻDE zapytanie,
-# a mimo to kod próbował dalej i nigdy nie spadał do darmowego DuckDuckGo
-# w crawlerze leadów. Po błędzie auth/kredytów/limitu backend jest wyłączany
-# do końca procesu (jeden przebieg crona), a wywołujący przechodzą na DDG.
+# Circuit breaker dla backendów wyszukiwania (Brave API / Brave HTML).
+# Po błędzie auth/limitu backend jest wyłączany do końca procesu (jeden
+# przebieg crona), a wywołujący przechodzą na darmowe DuckDuckGo/RSS.
 SEARCH_BACKEND_FATAL_STATUSES = frozenset({400, 401, 402, 403, 429})
 _DISABLED_SEARCH_BACKENDS: set = set()
 
@@ -130,7 +128,7 @@ def _filter_relevant_hits(query: str, hits: List[Dict[str, str]]) -> List[Dict[s
 
 
 def _bing_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
-    """Free Bing HTML fallback (no key) when DDG/Brave/Serper are dead."""
+    """Free Bing HTML fallback (no key) when DDG/Brave are dead."""
     global _BING_CONSECUTIVE_FAILURES
     if _BING_CONSECUTIVE_FAILURES >= 3:
         return []
@@ -395,7 +393,7 @@ def discover_providers_gemini_saopaulo(
 #
 # Flow: build a small, bounded set of web queries around the lead (company
 # sites, service catalogues, Facebook pages, neighbouring municipalities),
-# run them through Brave/Serper when configured and DuckDuckGo HTML
+# run them through Brave (API key or free HTML) and DuckDuckGo HTML
 # otherwise, extract a publicly listed e-mail (personal mailboxes of small
 # providers are welcome), verify the domain can receive mail (MX, with the
 # RFC 5321 implicit-MX A-record fallback), save the provider to the database
@@ -459,6 +457,93 @@ def verify_email_mx(email: str) -> bool:
     return result
 
 
+_BRAVE_HTML_CONSECUTIVE_FAILURES = 0
+
+
+def _parse_brave_html_results(page: str, max_results: int = 8) -> List[Dict[str, str]]:
+    """Parse Brave Search HTML result blocks (data-type="web").
+
+    Verified live 24 Dec 2026 without any API key: site:facebook.com/groups
+    intent queries return real group posts and provider queries return local
+    businesses. The visible <cite> carries the result URL.
+    """
+    hits: List[Dict[str, str]] = []
+    seen = set()
+    for block in page.split('data-type="web"')[1:]:
+        block = block[:6000]
+        title_m = re.search(r'class="title[^"]*" title="([^"]+)"', block)
+        cite_m = re.search(r"<cite[^>]*>(.*?)</cite>", block, re.DOTALL)
+        if not title_m or not cite_m:
+            continue
+        title = html_lib.unescape(title_m.group(1)).strip()
+        cite = html_lib.unescape(re.sub(r"<[^>]+>", "", cite_m.group(1)))
+        cite = cite.replace(" ", "").replace("›", "/").strip("/")
+        if not title or not cite or "." not in cite:
+            continue
+        url = cite if cite.startswith("http") else "https://" + cite
+        if "brave.com" in url or url in seen:
+            continue
+        seen.add(url)
+        snip_m = re.search(
+            r'class="[^"]*(?:snippet-description|generic-snippet|description)[^"]*"[^>]*>(.*?)</div>',
+            block, re.DOTALL,
+        )
+        snippet = ""
+        if snip_m:
+            snippet = html_lib.unescape(
+                re.sub(r"<[^>]+>", " ", snip_m.group(1))
+            ).strip()
+        date_m = re.search(
+            r"\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{1,2}, \d{4}\b"
+            r"|\b\d+ (?:days?|hours?|weeks?) ago\b|\bhá \d+ (?:dias?|horas?|semanas?)\b",
+            snippet, re.IGNORECASE,
+        )
+        hits.append({
+            "url": url, "title": title, "snippet": snippet,
+            "post_date": date_m.group(0) if date_m else "",
+        })
+        if len(hits) >= max_results:
+            break
+    return hits
+
+
+def _brave_html_search(query: str, max_results: int = 8) -> List[Dict[str, str]]:
+    """Free Brave Search HTML (no API key, no paid credits).
+
+Circuit-broken after 3 consecutive failures / fatal HTTP
+    statuses so a blocked Actions IP falls back to DuckDuckGo/RSS instead
+    of hammering Brave every query. Relevance-filtered like Bing/DDG.
+    """
+    global _BRAVE_HTML_CONSECUTIVE_FAILURES
+    if _BRAVE_HTML_CONSECUTIVE_FAILURES >= 3 or search_backend_disabled("BraveHTML"):
+        return []
+    clean_query = re.sub(r"\s*after:\d{4}-\d{2}-\d{2}\b", "", query)
+    try:
+        resp = httpx.get(
+            "https://search.brave.com/search",
+            params={"q": clean_query, "source": "web", "country": "BR", "search_lang": "pt"},
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+                "Accept-Language": "pt-BR,pt;q=0.9",
+            },
+            timeout=10.0, follow_redirects=True,
+        )
+        if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
+            disable_search_backend("BraveHTML")
+            _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
+            return []
+        resp.raise_for_status()
+    except Exception:
+        _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
+        return []
+    hits = _filter_relevant_hits(query, _parse_brave_html_results(resp.text, max_results))
+    if hits:
+        _BRAVE_HTML_CONSECUTIVE_FAILURES = 0
+    else:
+        _BRAVE_HTML_CONSECUTIVE_FAILURES += 1
+    return hits
+
+
 def _google_news_rss_search(query: str, max_results: int = 20) -> List[Dict[str, str]]:
     """Free Google News RSS search (no key). Unlike Bing/DDG HTML from
     Actions IPs, site:facebook.com queries here return real Brazilian
@@ -494,10 +579,10 @@ def _google_news_rss_search(query: str, max_results: int = 20) -> List[Dict[str,
 
 
 def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str]]:
-    """One bounded web search: Brave, else Serper, else free DuckDuckGo.
+    """One bounded web search: Brave API, else free Brave HTML, else DDG.
 
-    A dead paid backend (e.g. Serper 400 = no credits) is circuit-broken
-    for the rest of the run and the search falls back to free DuckDuckGo;
+    A dead backend is circuit-broken for the rest of the run and the
+    search falls back to free DuckDuckGo / Google News RSS;
     personal provider mailboxes are kept (see IGNORED_EMAIL_DOMAINS).
     """
     if settings.brave_search_api_key and not search_backend_disabled("Brave"):
@@ -525,28 +610,9 @@ def _search_provider_web(query: str, max_results: int = 8) -> List[Dict[str, str
                 ]
         except Exception:
             pass
-    if settings.serper_api_key and not search_backend_disabled("Serper"):
-        try:
-            resp = httpx.post(
-                "https://google.serper.dev/search",
-                headers={"X-API-KEY": settings.serper_api_key, "Content-Type": "application/json"},
-                json={"q": query, "gl": "br", "hl": "pt-br", "num": max_results},
-                timeout=10.0,
-            )
-            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
-                disable_search_backend("Serper")
-            if resp.status_code == 200:
-                return [
-                    {
-                        "url": str(item.get("link") or ""),
-                        "title": str(item.get("title") or ""),
-                        "snippet": str(item.get("snippet") or ""),
-                    }
-                    for item in resp.json().get("organic", [])
-                    if isinstance(item, dict)
-                ]
-        except Exception:
-            pass
+    hits = _brave_html_search(query, max_results=max_results)
+    if hits:
+        return hits
     hits = _ddg_html_search(query, max_results=max_results)
     if hits:
         return hits

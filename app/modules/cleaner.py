@@ -56,7 +56,7 @@ def _clean_with_ai(raw_text: str) -> Tuple[Optional[CleanedLeadSchema], str, Opt
                 return CleanedLeadSchema.model_validate_json(text), engine, None
             except Exception as exc:
                 error = f"{engine} invalid JSON: {exc}"
-        if os.getenv("AI_TEXT_PROVIDER", "deepseek").strip().lower() in ("deepseek", "qwen", "chinese"):
+        if os.getenv("AI_TEXT_PROVIDER", "deepseek").strip().lower() in ("deepseek", "chinese"):
             return None, "heuristic_fallback", error
         cleaned, gem_engine, gem_error = _clean_with_gemini(raw_text)
         if cleaned is not None:
