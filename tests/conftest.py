@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from app.config import settings
-from app.modules import email_verification
+from app.modules import email_verification, provider_discovery
 
 
 @pytest.fixture(autouse=True)
@@ -22,4 +22,7 @@ def _offline_email_verification(monkeypatch):
     )
     # Polling Resend w testach nigdy nie wychodzi do sieci.
     monkeypatch.setattr(settings, "dry_run", True)
+    # Circuit-breaker state must not leak between tests.
+    provider_discovery.reset_search_backends()
     yield
+    provider_discovery.reset_search_backends()

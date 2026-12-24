@@ -13,29 +13,20 @@ def test_sanitize_strips_email_and_phone():
 
 
 def test_no_key_no_provider(monkeypatch):
-    monkeypatch.delenv("QWEN_API_KEY", raising=False)
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     assert chinese_provider() is None
 
 
-def test_deepseek_primary_even_with_qwen(monkeypatch):
-    monkeypatch.setenv("QWEN_API_KEY", "test-key")
+def test_deepseek_only_provider(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     monkeypatch.delenv("AI_TEXT_PROVIDER", raising=False)
     name, base, _key, model = chinese_provider()
     assert name == "deepseek" and "api.deepseek.com" in base and model == "deepseek-chat"
 
 
-def test_qwen_default_singapore(monkeypatch):
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.setenv("QWEN_API_KEY", "test-key")
-    name, base, _key, model = chinese_provider()
-    assert name == "qwen" and "dashscope-intl" in base and model == "qwen-flash"
-
 
 def test_chat_json_sanitizes_and_parses(monkeypatch):
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.setenv("QWEN_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
     captured = {}
 
     class FakeResp(io.BytesIO):
@@ -52,6 +43,6 @@ def test_chat_json_sanitizes_and_parses(monkeypatch):
 
     with patch("app.ai_provider.urllib.request.urlopen", fake_urlopen):
         text, engine, error = chinese_chat_json("sys", "mail a@b.com preciso pintor")
-    assert text == '{"ok": true}' and engine == "qwen_chat" and error is None
+    assert text == '{"ok": true}' and engine == "deepseek_chat" and error is None
     assert "a@b.com" not in captured["body"]
     assert captured["url"].endswith("/chat/completions")

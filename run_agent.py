@@ -28,8 +28,8 @@ def _resolve_crawler_flags(args) -> tuple[bool, bool]:
     """(public_web, free_web) defaults for scheduled runs.
 
     The cron workflow already passes the other crawler flags and the
-    Brave/Serper secrets, so free web (no key needed, DuckDuckGo fallback)
-    and public web (only when a Brave/Serper key is configured) turn on by
+    free Brave HTML search (no key needed), so free web and public web
+    turn on by
     themselves in scheduled runs. Explicit --free-web/--no-free-web and
     --public-web-search/--no-public-web-search always win.
     """
@@ -37,10 +37,9 @@ def _resolve_crawler_flags(args) -> tuple[bool, bool]:
         args.gemini_search, args.google_news_rss, args.bluesky,
         args.threads, args.reddit,
     ))
-    has_search_key = bool(settings.brave_search_api_key or settings.serper_api_key)
     public_web = (
         args.public_web_search if args.public_web_search is not None
-        else bool(scheduled and has_search_key)
+        else bool(scheduled)
     )
     free_web = args.free_web if args.free_web is not None else bool(scheduled)
     return public_web, free_web
@@ -189,8 +188,7 @@ def main() -> None:
         "--public-web-search",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Publiczny web przez Serper/Brave (domyślnie włączony w harmonogramie, "
-             "gdy sekret BRAVE_SEARCH_API_KEY lub SERPER_API_KEY jest ustawiony; "
+        help="Publiczny web przez darmowy Brave HTML (domyślnie włączony w harmonogramie; "
              "--no-public-web-search wyłącza)",
     )
     parser.add_argument("--sync-aws", action="store_true", help="Zsynchronizuj usługodawców z AWS WebService")

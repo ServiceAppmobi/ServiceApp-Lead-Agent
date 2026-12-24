@@ -134,7 +134,6 @@ def main() -> None:
                 "gemini": settings.gemini_api_key,
                 "reddit_oauth": settings.reddit_client_id and settings.reddit_client_secret,
                 "brave": settings.brave_search_api_key,
-                "serper": settings.serper_api_key,
                 "aws_providers": settings.aws_providers_api_url,
             }.items()
         },

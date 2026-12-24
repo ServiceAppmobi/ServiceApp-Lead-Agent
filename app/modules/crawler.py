@@ -28,6 +28,7 @@ from app.database import Database, utc_now_iso
 from app.models import RawPostIn
 from app.modules.provider_discovery import (
     SEARCH_BACKEND_FATAL_STATUSES,
+    _brave_html_search,
     _ddg_html_search,
     disable_search_backend,
     search_backend_disabled,
@@ -329,74 +330,30 @@ def _search_brave_web(
         return []
 
 
-def _search_serper_web(
-    query: str, max_results: int = 10, tbs: str = "qdr:m",
+def _search_brave_html_web(
+    query: str, max_results: int = 10,
     stats: Optional[CrawlStats] = None,
 ) -> List[Dict[str, str]]:
+    """Free Brave Search HTML backend (no key)."""
     stats = stats or CrawlStats()
-    if not settings.serper_api_key:
-        stats.error("Serper: missing API key")
-        return []
-    if search_backend_disabled("Serper"):
+    if search_backend_disabled("BraveHTML"):
         return []
     stats.requests += 1
-    try:
-        resp = httpx.post(
-            "https://google.serper.dev/search",
-            headers={
-                "X-API-KEY": settings.serper_api_key,
-                "Content-Type": "application/json",
-            },
-            json={
-                "q": query,
-                "gl": "br",
-                "hl": "pt-br",
-                "tbs": tbs,
-                "num": max_results,
-            },
-            timeout=10.0,
-        )
-        if not stats.http(resp, "Serper"):
-            if resp.status_code in SEARCH_BACKEND_FATAL_STATUSES:
-                disable_search_backend("Serper")
-                stats.error(
-                    "Serper disabled for this run (HTTP "
-                    f"{resp.status_code}: check SERPER_API_KEY credits); "
-                    "falling back to free DuckDuckGo/Gemini"
-                )
-            return []
-        results = resp.json().get("organic", [])
-        hits: List[Dict[str, str]] = []
-        for item in results:
-            if not isinstance(item, dict):
-                continue
-            hits.append(
-                {
-                    "title": str(item.get("title") or "").strip(),
-                    "snippet": str(item.get("snippet") or "").strip(),
-                    "url": str(item.get("link") or "").strip(),
-                    "post_date": str(item.get("date") or "").strip(),
-                }
-            )
-        return hits
-    except (httpx.HTTPError, ValueError) as exc:
-        stats.error(f"Serper: {type(exc).__name__}: {exc}")
-        return []
+    hits = _brave_html_search(query, max_results=max_results)
+    if not hits and search_backend_disabled("BraveHTML"):
+        stats.error("BraveHTML disabled for this run; falling back to DuckDuckGo")
+    return hits
 
 
 def _search_web_with_ddg_fallback(
     query: str, max_results: int = 10, stats: Optional[CrawlStats] = None,
     freshness: str = "pm", tbs: str = "qdr:m",
 ) -> tuple[List[Dict[str, str]], str, bool]:
-    """Paid web search with a free DuckDuckGo fallback.
+    """Web search: Brave API (optional key), free Brave HTML, then DDG.
 
-    Returns (hits, backend_label, paid_backend_failed). The fallback fires
-    when no paid key is configured OR the configured backend failed/was
-    circuit-broken (e.g. Serper HTTP 400, no credits) — previously a dead
-    Serper key silently zeroed public-web, free-web and Threads search,
-    because DuckDuckGo/Gemini were only used when NO key was present.
-    A paid backend that answered successfully with zero hits does not
-    trigger the fallback (avoids hammering DuckDuckGo every query).
+    Returns (hits, backend_label, backend_failed). No paid search key is
+    required: Brave HTML is the free equivalent. A backend that answered with zero hits does
+    not trigger the next fallback unless it was circuit-broken.
     """
     stats = stats or CrawlStats()
     paid_failed = False
@@ -405,12 +362,15 @@ def _search_web_with_ddg_fallback(
         if hits or not search_backend_disabled("Brave"):
             return hits, "Brave", False
         paid_failed = True
-    elif settings.serper_api_key and not search_backend_disabled("Serper"):
-        hits = _search_serper_web(query, max_results=max_results, tbs=tbs, stats=stats)
-        if hits or not search_backend_disabled("Serper"):
-            return hits, "Serper", False
-        paid_failed = True
-    elif settings.brave_search_api_key or settings.serper_api_key:
+    if not search_backend_disabled("BraveHTML"):
+        hits = _search_brave_html_web(query, max_results=max_results, stats=stats)
+        if hits:
+            return hits, "BraveHTML", False
+        if search_backend_disabled("BraveHTML"):
+            paid_failed = True
+        else:
+            return hits, "BraveHTML", False
+    if settings.brave_search_api_key and search_backend_disabled("Brave"):
         paid_failed = True  # configured but circuit-broken earlier this run
     stats.requests += 1
     # DuckDuckGo does not understand Google's after: operator.
@@ -468,7 +428,7 @@ def _exact_search_date(value: str) -> str:
 
 def _facebook_search_queries(city_query: str) -> List[str]:
     """site:facebook.com queries for public group/page posts, run through the
-    existing search backends (Brave/Serper) and Google News RSS. One query
+    existing search backends (Brave API/HTML) and Google News RSS. One query
     per service cluster so every category in PROFESSIONS is covered."""
     intent = '("preciso de" OR "procuro" OR "quem indica" OR "alguém indica")'
     clusters = [
@@ -510,12 +470,12 @@ def crawl_public_web_requests(
 ) -> List[str]:
     """Search public web indexes for fresh customer requests in rotating city
     groups, including site:facebook.com queries. The backend freshness window
-    (Brave `freshness` / Serper `tbs` + `after:`) counts as indicated
+    (Brave `freshness` + `after:`) counts as indicated
     freshness, so undated hits are kept at lower confidence instead of being
     dropped."""
     stats = stats or CrawlStats()
     inserted_ids: List[str] = []
-    # No paid key (or a dead one, e.g. Serper without credits) no longer
+    # No paid key needed: free Brave HTML / DDG carry this search.
     # disables this source: _search_web_with_ddg_fallback uses DuckDuckGo.
 
     groups = _rotating_city_groups()
@@ -797,9 +757,8 @@ def crawl_free_web_saopaulo(
     db: Database, max_per_profession: int = 12, stats: Optional[CrawlStats] = None,
 ) -> List[str]:
     """
-    Crawler webowy dla zawodów w aktywnym regionie: korzysta z Brave Search API lub Serper.dev,
-    jeśli są skonfigurowane, a w przeciwnym razie spada do darmowego DuckDuckGo HTML
-    (bez klucza API). Wyniki przechodzą ten sam filtr intencji/usługi/lokalizacji
+    Crawler webowy dla zawodów w aktywnym regionie: korzysta z darmowego Brave Search HTML
+    (bez klucza API; opcjonalnie Brave Search API), a w przeciwnym razie spada do DuckDuckGo HTML. Wyniki przechodzą ten sam filtr intencji/usługi/lokalizacji
     co inne źródła; brak dokładnej daty obniża pewność leada (cleaner), zamiast
     odrzucać wynik.
     """
@@ -1686,8 +1645,8 @@ def crawl_threads_saopaulo(
 ) -> List[str]:
     """
     Crawler dla publicznych postów Threads (`threads.com` / `threads.net`) w aktywnym regionie:
-    1. Brave Search API (`BRAVE_SEARCH_API_KEY`)
-    2. Serper.dev API (`SERPER_API_KEY`)
+    1. Brave Search API (`BRAVE_SEARCH_API_KEY`, opcjonalny)
+    2. Darmowy Brave Search HTML (bez klucza)
     3. Fallback Gemini Google Search (`GEMINI_API_KEY`) dla zapytań Threads regionu.
     """
     inserted_ids: List[str] = []
@@ -1695,10 +1654,8 @@ def crawl_threads_saopaulo(
     groups = _rotating_city_groups()
     stats.planned_cities.extend(city for group in groups for city in group)
 
-    # Brave/Serper when healthy, free DuckDuckGo when the paid backend is
-    # missing/dead (Serper 400 = no credits), Gemini below as last resort.
-    # Previously a configured-but-dead Serper key returned here with zero
-    # hits and Gemini was never tried.
+    # Brave API/HTML when healthy, free DuckDuckGo when Brave is blocked,
+    # Gemini below as last resort.
     freshness = "pw" if max_age_days <= 7 else "pm"
     tbs = "qdr:w" if max_age_days <= 7 else "qdr:m"
     search_hits_total = 0

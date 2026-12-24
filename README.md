@@ -21,7 +21,7 @@ Wiadomości wysyłane przez `--test-email` używają bezpośrednich linków do l
 
 Opcja ręcznego uruchomienia Actions `diagnostic_only` sprawdza dostępność źródeł, metadane wyszukiwania Gemini oraz różnicę między restrykcyjnym i diagnostycznym zapytaniem. Nie zapisuje leadów, nie wysyła wiadomości i nie synchronizuje danych. Lokalnie: `python run_search_diagnostics.py`.
 
-Opcjonalny crawler publicznego indeksu WWW (`--public-web-search`) obsługuje Serper lub Brave, szuka świeżych próśb według rotowanych grup miast i kategorii oraz wymaga dokładnej daty, publicznego URL-a, intencji klienta i lokalizacji w oryginalnym tytule/fragmencie. Jest domyślnie wyłączony, aby nie wykonywać płatnych zapytań bez decyzji operatora. Po skonfigurowaniu `SERPER_API_KEY` lub `BRAVE_SEARCH_API_KEY` można go włączyć wejściem `public_web_search` przy ręcznym uruchomieniu Actions.
+Opcjonalny crawler publicznego indeksu WWW (`--public-web-search`) obsługuje darmowy Brave Search HTML (bez klucza; opcjonalnie Brave API), szuka świeżych próśb według rotowanych grup miast i kategorii oraz wymaga dokładnej daty, publicznego URL-a, intencji klienta i lokalizacji w oryginalnym tytule/fragmencie. Jest domyślnie wyłączony, aby nie wykonywać płatnych zapytań bez decyzji operatora. Można go włączyć wejściem `public_web_search` przy ręcznym uruchomieniu Actions.
 
 ## Zasięg geograficzny
 
@@ -35,7 +35,7 @@ Ten sam agent działa też dla metropolii Rio de Janeiro (Rio de Janeiro, Niter�
 - Harmonogram GitHub Actions: `cron: "0 11-23 * * *"` (11:00–23:00 UTC = 8:00–20:00 BRT). `DRY_RUN` bez zmian.
 - Limit dzienny e-maili: **twardy cap 20/dzień na region** — São Paulo osobno 20 i Rio de Janeiro osobno 20 (osobne bazy, osobny licznik dzienny). Workflow przekazuje literalnie `MAX_DAILY_EMAILS: "20"` (nie sekret; wcześniej domyślne/sekretne `50` pokazywało się w logach, mimo że kod ograniczał wysyłkę do 20 przez `min(wartość, 20)`). Sekret `MAX_DAILY_EMAILS` można usunąć albo ustawić na 20.
 - Nadawca ofert: **zawsze `ServiceApp <new.lead@serviceapp.mobi>`**, wymuszony w kodzie (`LEAD_EMAIL_FROM` w `app/config.py`); env/sekret `LEAD_EMAIL_FROM` jest ignorowany, a workflow przekazuje adres literalnie. Raporty do Pawła nadal idą z `office@serviceapp.mobi` (`EMAIL_FROM`). Sekret `LEAD_EMAIL_FROM` można usunąć.
-- Martwy backend wyszukiwania nie zeruje źródeł: Serper/Brave po HTTP 400/401/402/403/429 (np. Serper bez kredytów) jest wyłączany do końca przebiegu (circuit breaker), a public-web, free-web i Threads spadają do darmowego DuckDuckGo, Threads dodatkowo do Gemini, Reddit po błędzie OAuth/publicznego JSON do PullPush. Wcześniej sam obecny, ale martwy klucz Serpera blokował te fallbacki i dawał 0 leadów.
+- Martwy backend wyszukiwania nie zeruje źródeł: Brave po HTTP 400/401/402/403/429 jest wyłączany do końca przebiegu (circuit breaker), a public-web, free-web i Threads spadają do darmowego DuckDuckGo, Threads dodatkowo do Gemini, Reddit po błędzie OAuth/publicznego JSON do PullPush. 
 - Rio ma osobną bazę `serviceapp_leads_rio.db` (cache workflow; dodatkowo kopia bazy Rio jest zapisywana w głównej bazie, więc stan przetrwa nawet bez zmiany cache).
 - Ręcznie: `python run_agent.py --region rio_de_janeiro --gemini-search --google-news-rss --bluesky --reddit --threads --followups` albo `LEAD_AGENT_REGION=rio_de_janeiro`.
 - Wyłączenie drugiego regionu: `LEAD_AGENT_REGIONS=sao_paulo`.
@@ -125,14 +125,12 @@ w `.env.example`.
 
 ## AI provider policy (cost reduction, 2026-12-16)
 
-- **Chinese text AI (Qwen Singapore / DeepSeek)** is the default for
+- **Chinese text AI (DeepSeek only)** is the default for
   classification of public posts (`app/modules/cleaner.py`) when
-  `QWEN_API_KEY` or `DEEPSEEK_API_KEY` is set. E-mails and phone numbers
   are stripped from the prompt before sending. Fallback: Gemini, then
   the local heuristic.
 - **Gemini stays** for Google-Search-grounded lead/provider discovery
-  (Qwen/DeepSeek have no equivalent grounding) and as classification
+  (DeepSeek has no equivalent grounding) and as classification
   fallback.
 - Set `AI_TEXT_PROVIDER=gemini` to disable the Chinese provider.
-- GitHub Actions secrets to add: `QWEN_API_KEY` (preferred) and/or
   `DEEPSEEK_API_KEY`; the workflow must pass them as env vars.
