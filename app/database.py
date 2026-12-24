@@ -177,6 +177,47 @@ class Database:
                     provider_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                -- Learning loop (24.12.2026): wyniki każdego przebiegu,
+                -- yield per źródło/zapytanie, dziennik adaptacji i wagi.
+                -- Ta sama baza SQLite jest persystowana między przebiegami
+                -- GitHub Actions przez actions/cache (jak suppression).
+                CREATE TABLE IF NOT EXISTS learning_runs (
+                    run_id TEXT PRIMARY KEY,
+                    region TEXT NOT NULL DEFAULT '',
+                    dry_run INTEGER NOT NULL DEFAULT 1,
+                    started_at TEXT NOT NULL,
+                    summary_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS learning_source_yield (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    query_key TEXT NOT NULL DEFAULT '',
+                    raw INTEGER NOT NULL DEFAULT 0,
+                    kept INTEGER NOT NULL DEFAULT 0,
+                    inserted INTEGER NOT NULL DEFAULT 0,
+                    approved_leads INTEGER NOT NULL DEFAULT 0,
+                    offers_sent INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_learning_yield_window
+                    ON learning_source_yield (created_at, source, query_key);
+                CREATE TABLE IF NOT EXISTS learning_journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    numbers_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS learning_weights (
+                    source TEXT NOT NULL,
+                    query_key TEXT NOT NULL DEFAULT '',
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    reason TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (source, query_key)
+                );
                 """
             )
             raw_columns = {row["name"] for row in conn.execute("PRAGMA table_info(raw_posts)")}

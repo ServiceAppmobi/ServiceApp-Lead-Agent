@@ -10,6 +10,7 @@ from app.config import (
     settings,
 )
 from app.database import Database
+from app.modules import learning
 from app.modules.email_verification import pre_send_check
 
 
@@ -120,6 +121,12 @@ def verify_provider_can_receive(
     # Licznik z bazy aktywnego regionu: São Paulo i Rio mają osobne bazy,
     # więc limit 20/dzień obowiązuje osobno dla każdego regionu.
     daily_limit = min(settings.max_daily_emails, MAX_DAILY_EMAILS_HARD_CAP)
+    # Learning loop / reputacja domeny: complaint w 7d albo bounce >20%
+    # przy >=20 wysyłkach/7d pauzuje wysyłkę (limit 0); bounce >10% przy
+    # >=10 wysyłkach tnie limit o połowę. Nigdy nie podnosi limitu.
+    daily_limit, reputation = learning.effective_daily_limit(db, daily_limit)
+    if reputation["paused"]:
+        return False, "learning_reputation_pause:" + "; ".join(reputation["reasons"])
     if total_today and total_today["cnt"] >= daily_limit:
         return False, "global_daily_limit_reached"
 

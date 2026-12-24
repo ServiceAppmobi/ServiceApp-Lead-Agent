@@ -329,6 +329,14 @@ def render_markdown_report(db: Database) -> str:
                 f"| `{s['lead_id']}` | {s['service_category']} | {s['neighborhood'] or s['city']} | {s['author_name']} | `{s['sold_to_provider_id'] or '-'}` |"
             )
 
+    # Learning loop: baseline 7/28d, wagi źródeł, dziennik adaptacji —
+    # ta sama sekcja zasila raport tygodniowy.
+    try:
+        from app.modules import learning
+
+        lines += ["", learning.weekly_learning_report(db)]
+    except Exception as exc:
+        lines += ["", f"### 🧠 Learning loop\n\n_unavailable: {type(exc).__name__}: {exc}_"]
     return "\n".join(lines) + "\n"
 
 
