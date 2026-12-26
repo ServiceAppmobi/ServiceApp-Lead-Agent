@@ -860,6 +860,12 @@ class Settings:
     max_providers_per_lead: int = int(os.getenv("MAX_PROVIDERS_PER_LEAD", "3"))
     # On-demand provider web search for leads with no database match.
     enable_provider_web_search: bool = _env_bool("ENABLE_PROVIDER_WEB_SEARCH", True)
+    # Read-only Dataverse company-pool fallback (São Paulo, 7 categories)
+    # when web discovery finds nobody. Inert without the 7 Dataverse/CRM
+    # secrets; see app/modules/crm_provider_fallback.py.
+    enable_crm_provider_fallback: bool = _env_bool(
+        "ENABLE_CRM_PROVIDER_FALLBACK", True
+    )
     provider_search_max_queries_per_lead: int = int(
         os.getenv("PROVIDER_SEARCH_MAX_QUERIES_PER_LEAD", "3")
     )
