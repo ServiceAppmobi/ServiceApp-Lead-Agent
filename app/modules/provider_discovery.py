@@ -19,7 +19,8 @@ from app.config import (
     settings,
 )
 from app.database import Database
-from app.modules.email_verification import check_suppression
+from app.modules.crm_provider_fallback import fetch_crm_candidates
+from app.modules.email_verification import check_suppression, record_suppression
 
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 # Personal mailboxes (gmail.com, hotmail.com, outlook.com, yahoo.com, ...)
@@ -711,6 +712,9 @@ def discover_providers_for_lead(
         "skipped_existing": 0,
         "skipped_unsubscribed": 0,
         "skipped_suppressed": 0,
+        "crm_candidates": 0,
+        "crm_saved": 0,
+        "crm_suppression_synced": 0,
     }
     if lead.get("service_category") not in PROFESSIONS:
         return result
@@ -729,7 +733,15 @@ def discover_providers_for_lead(
 
     seen_emails: set[str] = set()
 
-    def save_candidate(name: str, email: Optional[str], phone: str = "") -> bool:
+    def save_candidate(
+        name: str,
+        email: Optional[str],
+        phone: str = "",
+        source: str = "on_demand_web_search",
+        record_city: str = "",
+        record_lat: Optional[float] = None,
+        record_lng: Optional[float] = None,
+    ) -> bool:
         if not email:
             result["skipped_no_email"] += 1
             return False
@@ -758,13 +770,13 @@ def discover_providers_for_lead(
             "email": email,
             "phone": phone[:30],
             "service_category": lead["service_category"],
-            "city": city,
-            "neighborhood": neighborhood,
-            "lat": lat,
-            "lng": lng,
+            "city": record_city or city,
+            "neighborhood": neighborhood if not record_city else "",
+            "lat": lat if record_lat is None else record_lat,
+            "lng": lng if record_lng is None else record_lng,
             "languages": ["pt"],
             "has_serviceapp": False,
-            "source": "on_demand_web_search",
+            "source": source,
         }
         db.upsert_provider(record)
         result["saved"].append(record)
@@ -788,6 +800,46 @@ def discover_providers_for_lead(
                 result["website_fetches"] += 1
                 email = fetch_public_email_from_website(hit["url"], timeout=4.0)
             save_candidate(str(hit.get("title") or "").strip(), email)
+
+    # CRM company-pool fallback (São Paulo only, 7 categories): the
+    # company agent's Dataverse companies, read-only, when web search
+    # found nobody (Brave blocks Actions IPs). Same save_candidate
+    # gates as web hits: existing/unsubscribed/suppressed/MX checks,
+    # max-3 target, then normal verifier/sender caps downstream.
+    if (
+        len(result["saved"]) < wanted
+        and ACTIVE_REGION.key == "sao_paulo"
+        and settings.enable_crm_provider_fallback
+    ):
+        crm_candidates, crm_suppressed = fetch_crm_candidates(
+            lead["service_category"]
+        )
+        for suppressed_email in crm_suppressed:
+            if record_suppression(
+                db, suppressed_email, "crm_company_agent_suppressed",
+                source="crm_company_agent",
+            ):
+                result["crm_suppression_synced"] += 1
+        result["crm_candidates"] = len(crm_candidates)
+        for candidate in crm_candidates:
+            if len(result["saved"]) >= wanted:
+                break
+            result["candidates_checked"] += 1
+            crm_city = find_service_area_city(candidate.get("city") or "")
+            if crm_city and crm_city in REGION_CITIES:
+                c_lat, c_lng = REGION_CITIES[crm_city]
+            else:
+                crm_city, c_lat, c_lng = city, lat, lng
+            if save_candidate(
+                candidate.get("name") or "",
+                candidate.get("email"),
+                phone=candidate.get("phone") or "",
+                source="crm_company_agent",
+                record_city=crm_city,
+                record_lat=c_lat,
+                record_lng=c_lng,
+            ):
+                result["crm_saved"] += 1
 
     # Gemini Google Search as one more bounded source when still short.
     if (
