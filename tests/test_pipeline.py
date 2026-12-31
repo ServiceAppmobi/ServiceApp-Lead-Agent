@@ -369,7 +369,7 @@ def test_freshness_filter_rejects_old_posts() -> None:
     assert is_recent_post_date(None, max_age_days=30) is False
 
 
-def test_service_area_includes_all_municipal_seats_within_50_km() -> None:
+def test_service_area_includes_all_municipal_seats_within_100_km() -> None:
     from datetime import datetime, timezone
 
     from app.config import (
@@ -383,7 +383,7 @@ def test_service_area_includes_all_municipal_seats_within_50_km() -> None:
     from app.modules.aws_sync import normalize_aws_provider
     from app.modules.crawler import _expanded_bluesky_queries
 
-    assert len(SAO_PAULO_AREA_CITIES) == 43
+    assert len(SAO_PAULO_AREA_CITIES) == 52
     assert all(
         haversine_km(*SAO_PAULO_CENTER, *coordinates) <= SAO_PAULO_SEARCH_RADIUS_KM
         for coordinates in SAO_PAULO_AREA_CITIES.values()
@@ -525,14 +525,14 @@ def test_search_diagnostics_distinguishes_empty_output_from_empty_results() -> N
     assert empty_results["search_queries"] == ["encanador Guarulhos"]
 
 
-def test_city_rotation_covers_each_category_in_six_scheduled_runs() -> None:
+def test_city_rotation_covers_each_category_in_seven_scheduled_runs() -> None:
     from datetime import datetime, timezone
     from app.config import PROFESSIONS, SAO_PAULO_AREA_CITIES
     from app.modules.crawler import _rotating_city_groups
 
     runs = [
         datetime(2026, 12, day, hour, tzinfo=timezone.utc)
-        for day, hour in ((3, 12), (3, 15), (3, 18), (3, 21), (4, 12), (4, 15))
+        for day, hour in ((3, 12), (3, 15), (3, 18), (3, 21), (4, 12), (4, 15), (4, 18))
     ]
     for index, _ in enumerate(PROFESSIONS):
         groups = [
