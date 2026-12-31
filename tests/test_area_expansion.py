@@ -53,6 +53,7 @@ def test_cycle_stays_at_100km_before_ten_day_trigger(monkeypatch):
 
 def test_cycle_uses_200km_ring_after_ten_under_target_days(monkeypatch):
     db = _FakeDb(sent=0)
+    monkeypatch.setattr(pipeline.learning, "effective_daily_limit", lambda db_, base: (base, {}))
     monkeypatch.setattr(pipeline, "_run_cycle_once", lambda db_, **kw: {"emails_sent": []})
     monkeypatch.setattr(pipeline, "_area_expansion_policy", lambda *a, **k: {
         "expanded_to_200km": True, "under_target_days": 10
@@ -92,3 +93,8 @@ def test_200km_policy_starts_after_ten_completed_days(tmp_path):
     assert state["completed_days"] == 10
     assert state["under_target_days"] == 10
     assert state["expanded_to_200km"] is True
+
+    # Once expanded, the wider area remains active even after a later day reaches the cap.
+    db.execute("UPDATE area_expansion_policy SET expanded_to_200km = 1 WHERE region = ?", (pipeline.ACTIVE_REGION.key,))
+    latched = pipeline._area_expansion_policy(db, daily_target=0, now=datetime(2027, 1, 12, 13, 0, tzinfo=timezone.utc))
+    assert latched["expanded_to_200km"] is True
