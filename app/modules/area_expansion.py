@@ -1,7 +1,7 @@
 """Stopniowe rozszerzanie obszaru poszukiwań leadów.
 
 Reguła (Pawel, 17.12.2026): jeżeli w bieżącym obszarze (São Paulo /
-Rio de Janeiro + 50 km) nie ma wystarczającej liczby leadów, żeby
+Rio de Janeiro + 100 km) nie ma wystarczającej liczby leadów, żeby
 wykorzystać dzienny limit wysyłki (20 e-maili/dzień/region, twardy
 cap), agent ma samoczynnie powiększać obszar działania — większe
 pierścienie miast, potem cały stan, potem cała Brazylia — aż limit
@@ -45,13 +45,6 @@ _SP_RINGS: List[Tuple[str, float, Dict[str, Coords]]] = [
     }),
 ]
 _RIO_RINGS: List[Tuple[str, float, Dict[str, Coords]]] = [
-    ("Rio de Janeiro + 100 km", 100.0, {
-        "Petrópolis": (-22.5112, -43.1779), "Teresópolis": (-22.4122, -42.9660),
-        "Nova Friburgo": (-22.2819, -42.5311),
-        "Volta Redonda": (-22.5231, -44.1042), "Barra Mansa": (-22.5448, -44.1719),
-        "Angra dos Reis": (-23.0067, -44.3181), "Cabo Frio": (-22.8794, -42.0186),
-        "Araruama": (-22.8747, -42.3428), "Saquarema": (-22.9335, -42.5102),
-    }),
     ("Rio de Janeiro + 200 km", 200.0, {
         "Macaé": (-22.3708, -41.7869), "Campos dos Goytacazes": (-21.7545, -41.3244),
         "Resende": (-22.4686, -44.4467), "Juiz de Fora": (-21.7642, -43.3496),
