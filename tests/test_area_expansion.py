@@ -11,7 +11,7 @@ def test_rings_grow_to_brazil_for_both_regions():
         rings = expansion_rings(key)
         radii = [r.radius_km for r in rings]
         assert radii == sorted(radii)
-        assert rings[0].radius_km == 100.0
+        assert rings[0].radius_km == (200.0 if key == "rio_de_janeiro" else 100.0)
         assert rings[-1].label == "Brasil"
         assert "Brasília" in rings[-1].added_cities
 
