@@ -12,7 +12,7 @@ from app.config import REGIONS, find_service_area_city
 def test_rio_region_cities_and_coordinates():
     rio = REGIONS["rio_de_janeiro"]
     assert rio.main_city == "Rio de Janeiro"
-    assert rio.label == "Rio de Janeiro + 50 km"
+    assert rio.label == "Rio de Janeiro + 100 km"
     assert rio.database_filename == "serviceapp_leads_rio.db"
     for city in (
         "Rio de Janeiro", "Niterói", "São Gonçalo", "Duque de Caxias",
@@ -25,6 +25,10 @@ def test_rio_region_cities_and_coordinates():
         lat, lng = rio.cities[city]
         assert -23.5 < lat < -22.0
         assert -44.5 < lng < -42.0
+    assert "Petrópolis" in rio.cities
+    assert "Teresópolis" in rio.cities
+    assert "Nova Friburgo" in rio.cities
+    assert "Cabo Frio" in rio.cities
     assert "Copacabana" in rio.neighborhoods
     assert "Barra da Tijuca" in rio.neighborhoods
 
@@ -81,7 +85,7 @@ print(json.dumps({
     assert "Rio de Janeiro" in data["reddit"]
     assert "Rio de Janeiro" in data["bluesky"]
     assert data["threads_has_rio"] is True
-    assert "Rio de Janeiro + 50 km" in data["report_title"]
+    assert "Rio de Janeiro + 100 km" in data["report_title"]
 
 
 def test_rio_database_blob_persistence(tmp_path):
