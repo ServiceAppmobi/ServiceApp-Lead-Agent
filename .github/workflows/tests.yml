@@ -1,4 +1,5 @@
 name: Lead Agent tests
+# Covers the 100 km base areas and the delayed 200 km expansion policy.
 
 on:
   pull_request:
