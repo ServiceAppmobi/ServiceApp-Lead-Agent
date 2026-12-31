@@ -1,5 +1,5 @@
 name: Lead Agent tests
-# Covers the 100 km base areas and the delayed 200 km expansion policy.
+# Covers 100 km base areas, ten-day expansion gating, and city rotation.
 
 on:
   pull_request:
