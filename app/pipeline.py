@@ -313,14 +313,15 @@ def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None
     local_today = now.astimezone(BRAZIL_TIMEZONE).date()
     db.execute(
         "CREATE TABLE IF NOT EXISTS area_expansion_policy ("
-        "region TEXT PRIMARY KEY, monitoring_started_at TEXT NOT NULL)"
+        "region TEXT PRIMARY KEY, monitoring_started_at TEXT NOT NULL, "
+        "expanded_to_200km INTEGER NOT NULL DEFAULT 0)"
     )
     db.execute(
         "INSERT OR IGNORE INTO area_expansion_policy (region, monitoring_started_at) VALUES (?, ?)",
         (ACTIVE_REGION.key, now.isoformat()),
     )
     row = db.fetch_one(
-        "SELECT monitoring_started_at FROM area_expansion_policy WHERE region = ?",
+        "SELECT monitoring_started_at, expanded_to_200km FROM area_expansion_policy WHERE region = ?",
         (ACTIVE_REGION.key,),
     )
     started = datetime.fromisoformat(row["monitoring_started_at"]).astimezone(BRAZIL_TIMEZONE).date()
@@ -332,8 +333,11 @@ def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None
         "completed_days": completed_days,
         "daily_target": daily_target,
         "under_target_days": 0,
-        "expanded_to_200km": False,
+        "expanded_to_200km": bool(row["expanded_to_200km"]),
     }
+    if result["expanded_to_200km"]:
+        result["under_target_days"] = AREA_EXPANSION_OBSERVATION_DAYS
+        return result
     if daily_target <= 0 or completed_days < AREA_EXPANSION_OBSERVATION_DAYS:
         return result
 
@@ -356,6 +360,11 @@ def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None
             under_target = 0
     result["under_target_days"] = under_target
     result["expanded_to_200km"] = under_target == AREA_EXPANSION_OBSERVATION_DAYS
+    if result["expanded_to_200km"]:
+        db.execute(
+            "UPDATE area_expansion_policy SET expanded_to_200km = 1 WHERE region = ?",
+            (ACTIVE_REGION.key,),
+        )
     return result
 
 def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
