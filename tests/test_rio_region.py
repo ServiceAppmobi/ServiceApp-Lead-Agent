@@ -28,7 +28,9 @@ def test_rio_region_cities_and_coordinates():
     assert "Petrópolis" in rio.cities
     assert "Teresópolis" in rio.cities
     assert "Nova Friburgo" in rio.cities
-    assert "Cabo Frio" in rio.cities
+    assert "Araruama" in rio.cities
+    assert "Saquarema" in rio.cities
+    assert "Cabo Frio" not in rio.cities
     assert "Copacabana" in rio.neighborhoods
     assert "Barra da Tijuca" in rio.neighborhoods
 
