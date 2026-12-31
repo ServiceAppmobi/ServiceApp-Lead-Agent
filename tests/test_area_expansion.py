@@ -11,9 +11,9 @@ def test_rings_grow_to_brazil_for_both_regions():
         rings = expansion_rings(key)
         radii = [r.radius_km for r in rings]
         assert radii == sorted(radii)
-        assert rings[0].radius_km == (200.0 if key == "rio_de_janeiro" else 100.0)
-        assert rings[-1].label == "Brasil"
-        assert "Brasília" in rings[-1].added_cities
+        assert len(rings) == 1
+        assert rings[0].radius_km == 200.0
+        assert "Brasília" not in rings[0].added_cities
 
 
 def test_apply_ring_makes_city_resolvable_and_restores():
@@ -36,32 +36,38 @@ class _FakeDb:
         return {"cnt": self.sent}
 
 
-def test_cycle_expands_until_daily_limit(monkeypatch):
+def test_cycle_stays_at_100km_before_ten_day_trigger(monkeypatch):
     db = _FakeDb(sent=0)
-    calls = []
-
-    def fake_once(db_, **kwargs):
-        calls.append(len(ACTIVE_REGION.cities))
-        db.sent += 7  # każdy pierścień dokłada wysyłki
-        return {"emails_sent": []}
-
-    monkeypatch.setattr(pipeline, "_run_cycle_once", fake_once)
+    monkeypatch.setattr(pipeline, "_run_cycle_once", lambda db_, **kw: {"emails_sent": []})
+    monkeypatch.setattr(pipeline, "_area_expansion_policy", lambda *a, **k: {
+        "expanded_to_200km": False, "under_target_days": 0
+    })
     monkeypatch.setattr(pipeline.settings, "max_daily_emails", 20)
     summary = pipeline.run_full_cycle(db, crawl_free_web=True)
-    steps = summary["area_expansion"]
-    # 0 -> 7 -> 14 -> 21: stop po osiągnięciu limitu, bez dalszych pierścieni
-    assert len(steps) == 3
-    assert steps[-1]["emails_sent_last_24h"] >= 20
-    assert steps[-1]["remaining"] == 0
-    assert steps[1]["cities_added"]
-    # obszar bazowy przywrócony po cyklu
-    assert "Campinas" not in ACTIVE_REGION.cities
+    assert len(summary["area_expansion"]) == 1
+    assert summary["area_expansion"][0]["radius_km"] == 100.0
+
+
+def test_cycle_uses_200km_ring_after_ten_under_target_days(monkeypatch):
+    db = _FakeDb(sent=0)
+    monkeypatch.setattr(pipeline, "_run_cycle_once", lambda db_, **kw: {"emails_sent": []})
+    monkeypatch.setattr(pipeline, "_area_expansion_policy", lambda *a, **k: {
+        "expanded_to_200km": True, "under_target_days": 10
+    })
+    monkeypatch.setattr(pipeline.settings, "max_daily_emails", 20)
+    summary = pipeline.run_full_cycle(db, crawl_free_web=True)
+    assert len(summary["area_expansion"]) == 2
+    assert summary["area_expansion"][1]["radius_km"] == 200.0
+    assert summary["area_expansion"][1]["cities_added"]
 
 
 def test_no_expansion_without_search_or_when_limit_reached(monkeypatch):
     db = _FakeDb(sent=20)
     monkeypatch.setattr(pipeline, "_run_cycle_once", lambda db_, **kw: {"emails_sent": []})
     monkeypatch.setattr(pipeline.settings, "max_daily_emails", 20)
+    monkeypatch.setattr(pipeline, "_area_expansion_policy", lambda *a, **k: {
+        "expanded_to_200km": True, "under_target_days": 10
+    })
     summary = pipeline.run_full_cycle(db, crawl_free_web=True)
     assert len(summary["area_expansion"]) == 1
 
