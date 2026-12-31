@@ -320,6 +320,16 @@ def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None
         "INSERT OR IGNORE INTO area_expansion_policy (region, monitoring_started_at) VALUES (?, ?)",
         (ACTIVE_REGION.key, now.isoformat()),
     )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS area_expansion_daily_targets ("
+        "region TEXT NOT NULL, local_day TEXT NOT NULL, daily_target INTEGER NOT NULL, "
+        "PRIMARY KEY (region, local_day))"
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO area_expansion_daily_targets (region, local_day, daily_target) "
+        "VALUES (?, ?, ?)",
+        (ACTIVE_REGION.key, local_today.isoformat(), daily_target),
+    )
     row = db.fetch_one(
         "SELECT monitoring_started_at, expanded_to_200km FROM area_expansion_policy WHERE region = ?",
         (ACTIVE_REGION.key,),
@@ -353,8 +363,14 @@ def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None
             (start_local.astimezone(timezone.utc).isoformat(),
              end_local.astimezone(timezone.utc).isoformat(), "resend", "outlook_smtp"),
         )
+        target_row = db.fetch_one(
+            "SELECT daily_target FROM area_expansion_daily_targets "
+            "WHERE region = ? AND local_day = ?",
+            (ACTIVE_REGION.key, day.isoformat()),
+        )
+        day_target = int(target_row["daily_target"]) if target_row else daily_target
         sent_count = int(count["cnt"]) if count else 0
-        if sent_count < daily_target:
+        if day_target > 0 and sent_count < day_target:
             under_target += 1
         else:
             under_target = 0
