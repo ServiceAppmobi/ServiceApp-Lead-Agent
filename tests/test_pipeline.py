@@ -525,10 +525,12 @@ def test_search_diagnostics_distinguishes_empty_output_from_empty_results() -> N
     assert empty_results["search_queries"] == ["encanador Guarulhos"]
 
 
-def test_city_rotation_covers_each_category_in_seven_scheduled_runs() -> None:
+def test_city_rotation_covers_each_category_in_seven_scheduled_runs(monkeypatch) -> None:
     from datetime import datetime, timezone
     from app.config import PROFESSIONS, SAO_PAULO_AREA_CITIES
-    from app.modules.crawler import _rotating_city_groups
+    import app.modules.crawler as crawler
+    monkeypatch.setattr(crawler, "REGION_CITIES", SAO_PAULO_AREA_CITIES)
+    _rotating_city_groups = crawler._rotating_city_groups
 
     runs = [
         datetime(2026, 12, day, hour, tzinfo=timezone.utc)
