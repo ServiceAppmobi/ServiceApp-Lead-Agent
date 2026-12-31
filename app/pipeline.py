@@ -300,7 +300,7 @@ def _emails_sent_last_24h(db: Database) -> int:
 def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
     """Cykl z automatycznym rozszerzaniem obszaru (reguła Pawła 17.12.2026).
 
-    Start: bazowy obszar regionu (+50 km). Jeżeli po cyklu dzienny limit
+    Start: bazowy obszar regionu (São Paulo +50 km; Rio de Janeiro +100 km). Jeżeli po cyklu dzienny limit
     wysyłki (20/dzień/region, twardy cap) nie jest jeszcze wykorzystany
     i włączone jest wyszukiwanie leadów, obszar rośnie pierścień po
     pierścieniu (+100 km, +200 km, stan, Brazylia) i cykl powtarza się,
