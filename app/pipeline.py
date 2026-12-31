@@ -297,19 +297,79 @@ def _emails_sent_last_24h(db: Database) -> int:
     return int(row["cnt"]) if row else 0
 
 
+
+AREA_EXPANSION_OBSERVATION_DAYS = 10
+BRAZIL_TIMEZONE = timezone(timedelta(hours=-3))
+
+
+def _area_expansion_policy(db: Database, daily_target: int, now: datetime | None = None) -> Dict[str, Any]:
+    """Activate the 200 km ring only after 10 consecutive completed BRT days below target.
+
+    The observation start is persisted per regional SQLite database, so the
+    clock starts with this policy deployment rather than using old history.
+    Only real Resend/SMTP sends count; dry-run records do not satisfy the target.
+    """
+    now = now or datetime.now(timezone.utc)
+    local_today = now.astimezone(BRAZIL_TIMEZONE).date()
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS area_expansion_policy ("
+        "region TEXT PRIMARY KEY, monitoring_started_at TEXT NOT NULL)"
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO area_expansion_policy (region, monitoring_started_at) VALUES (?, ?)",
+        (ACTIVE_REGION.key, now.isoformat()),
+    )
+    row = db.fetch_one(
+        "SELECT monitoring_started_at FROM area_expansion_policy WHERE region = ?",
+        (ACTIVE_REGION.key,),
+    )
+    started = datetime.fromisoformat(row["monitoring_started_at"]).astimezone(BRAZIL_TIMEZONE).date()
+    completed_days = max(0, (local_today - started).days - 1)
+    result: Dict[str, Any] = {
+        "region": ACTIVE_REGION.key,
+        "monitoring_started_brt": started.isoformat(),
+        "observation_days_required": AREA_EXPANSION_OBSERVATION_DAYS,
+        "completed_days": completed_days,
+        "daily_target": daily_target,
+        "under_target_days": 0,
+        "expanded_to_200km": False,
+    }
+    if daily_target <= 0 or completed_days < AREA_EXPANSION_OBSERVATION_DAYS:
+        return result
+
+    under_target = 0
+    first_day = local_today - timedelta(days=AREA_EXPANSION_OBSERVATION_DAYS)
+    for offset in range(AREA_EXPANSION_OBSERVATION_DAYS):
+        day = first_day + timedelta(days=offset)
+        start_local = datetime.combine(day, datetime.min.time(), tzinfo=BRAZIL_TIMEZONE)
+        end_local = start_local + timedelta(days=1)
+        count = db.fetch_one(
+            "SELECT COUNT(*) AS cnt FROM sent_emails "
+            "WHERE sent_at >= ? AND sent_at < ? AND delivery_mode IN (?, ?)",
+            (start_local.astimezone(timezone.utc).isoformat(),
+             end_local.astimezone(timezone.utc).isoformat(), "resend", "outlook_smtp"),
+        )
+        sent_count = int(count["cnt"]) if count else 0
+        if sent_count < daily_target:
+            under_target += 1
+        else:
+            under_target = 0
+    result["under_target_days"] = under_target
+    result["expanded_to_200km"] = under_target == AREA_EXPANSION_OBSERVATION_DAYS
+    return result
+
 def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
     """Cykl z automatycznym rozszerzaniem obszaru (reguła Pawła 17.12.2026).
 
-    Start: bazowy obszar regionu (São Paulo +50 km; Rio de Janeiro +100 km). Jeżeli po cyklu dzienny limit
-    wysyłki (20/dzień/region, twardy cap) nie jest jeszcze wykorzystany
-    i włączone jest wyszukiwanie leadów, obszar rośnie pierścień po
-    pierścieniu (+100 km, +200 km, stan, Brazylia) i cykl powtarza się,
-    aż limit zostanie osiągnięty albo skończą się pierścienie. Limit
-    egzekwuje verifier, więc nigdy nie jest przekraczany; duplikaty
-    odsiewa ingest/verifier, usługodawcy szukani są przy leadzie.
-    Każdy krok jest logowany w summary["area_expansion"].
+    Start: bazowy obszar 100 km dla São Paulo i Rio de Janeiro.
+    Dopiero gdy przez 10 kolejnych zakończonych dni BRT agent nie osiąga
+    efektywnego dziennego limitu wysyłek, włącza dodatkowy pierścień 200 km.
+    Twarde limity i reguły reputacji nadal egzekwuje verifier.
     """
     daily_limit = min(settings.max_daily_emails, MAX_DAILY_EMAILS_HARD_CAP)
+    from app.modules import learning
+    daily_limit, reputation = learning.effective_daily_limit(db, daily_limit)
+    policy = _area_expansion_policy(db, daily_limit)
     searching = any(kwargs.get(flag) for flag in (
         "crawl_reddit", "crawl_free_web", "crawl_gemini_search",
         "crawl_google_news_rss", "crawl_bluesky", "crawl_threads",
@@ -326,7 +386,9 @@ def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
     steps: List[Dict[str, Any]] = []
     summary: Dict[str, Any] = {}
     try:
-        rings: List[Any] = [None] + (expansion_rings() if searching else [])
+        rings: List[Any] = [None] + (
+            expansion_rings() if searching and policy["expanded_to_200km"] else []
+        )
         for ring_index, ring in enumerate(rings):
             if ring_index > 0 and time.monotonic() > deadline:
                 print("[area-expansion] time budget reached; stopping expansion, next hourly run continues")
@@ -352,7 +414,7 @@ def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
             sent_total = _emails_sent_last_24h(db)
             step = {
                 "area": ACTIVE_REGION.label if ring is None else ring.label,
-                "radius_km": 50.0 if ring is None else ring.radius_km,
+                "radius_km": 100.0 if ring is None else ring.radius_km,
                 "cities_added": added,
                 "emails_sent_last_24h": sent_total,
                 "daily_limit": daily_limit,
@@ -365,6 +427,7 @@ def run_full_cycle(db: Database, **kwargs: Any) -> Dict[str, Any]:
     finally:
         restore_base_area(base_snapshot)
     summary["area_expansion"] = steps
+    summary["area_expansion_policy"] = policy
     return summary
 
 
