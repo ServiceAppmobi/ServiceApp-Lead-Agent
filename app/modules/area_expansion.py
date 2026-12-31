@@ -46,6 +46,8 @@ _SP_RINGS: List[Tuple[str, float, Dict[str, Coords]]] = [
 ]
 _RIO_RINGS: List[Tuple[str, float, Dict[str, Coords]]] = [
     ("Rio de Janeiro + 200 km", 200.0, {
+        "Volta Redonda": (-22.5231, -44.1042), "Barra Mansa": (-22.5448, -44.1719),
+        "Angra dos Reis": (-23.0067, -44.3181), "Cabo Frio": (-22.8794, -42.0186),
         "Macaé": (-22.3708, -41.7869), "Campos dos Goytacazes": (-21.7545, -41.3244),
         "Resende": (-22.4686, -44.4467), "Juiz de Fora": (-21.7642, -43.3496),
         "Nova Iguaçu": (-22.7592, -43.4511), "Rio das Ostras": (-22.5269, -41.9450),
