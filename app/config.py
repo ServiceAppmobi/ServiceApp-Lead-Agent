@@ -515,10 +515,10 @@ SAO_PAULO_NEIGHBORHOODS: Dict[str, Tuple[float, float]] = {
     "Sapopemba": (-23.6050, -46.5200),
 }
 
-# Municipal seats within 50 km of central São Paulo, using straight-line distance.
+# Municipal seats within 100 km of central São Paulo, using straight-line distance.
 # Coordinates are from the PNLBrasil/Municipios-Brasileiros municipal dataset.
 SAO_PAULO_CENTER = (-23.5505, -46.6333)
-SAO_PAULO_SEARCH_RADIUS_KM = 50.0
+SAO_PAULO_SEARCH_RADIUS_KM = 100.0
 SAO_PAULO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
     "São Paulo": (-23.53290, -46.63950),
     "São Caetano do Sul": (-23.62290, -46.55480),
@@ -563,6 +563,15 @@ SAO_PAULO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
     "Atibaia": (-23.11710, -46.55630),
     "Bom Jesus dos Perdões": (-23.13560, -46.46750),
     "Santa Isabel": (-23.31720, -46.22370),
+    "Campinas": (-22.9099, -47.0626),
+    "Santos": (-23.9608, -46.3336),
+    "São José dos Campos": (-23.2237, -45.9009),
+    "Sorocaba": (-23.5015, -47.4526),
+    "São Vicente": (-23.9631, -46.3919),
+    "Praia Grande": (-24.0089, -46.4124),
+    "Guarujá": (-23.9939, -46.2564),
+    "Indaiatuba": (-23.0903, -47.2181),
+    "Itu": (-23.2642, -47.2993),
 }
 
 # Rio de Janeiro neighbourhoods (bairros) with approximate coordinates.
@@ -694,7 +703,7 @@ class RegionConfig:
 REGIONS: Dict[str, RegionConfig] = {
     "sao_paulo": RegionConfig(
         key="sao_paulo",
-        label="São Paulo + 50 km",
+        label="São Paulo + 100 km",
         main_city="São Paulo",
         abbreviation="SP",
         center=SAO_PAULO_CENTER,
