@@ -639,10 +639,11 @@ RIO_DE_JANEIRO_NEIGHBORHOODS: Dict[str, Tuple[float, float]] = {
     "Honório Gurgel": (-22.8450, -43.3500),
 }
 
-# Municipal seats of the Rio de Janeiro metropolitan area (Grande Rio /
+# Municipal seats within 100 km of central Rio de Janeiro, including the metropolitan area and the first expansion ring.
+# Coordinates are approximate municipal seats.
 # Baixada Fluminense + Leste Fluminense), Rio de Janeiro + 50 km.
 RIO_DE_JANEIRO_CENTER = (-22.9068, -43.1729)
-RIO_DE_JANEIRO_SEARCH_RADIUS_KM = 50.0
+RIO_DE_JANEIRO_SEARCH_RADIUS_KM = 100.0
 RIO_DE_JANEIRO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
     "Rio de Janeiro": (-22.9068, -43.1729),
     "Niterói": (-22.8832, -43.1034),
@@ -665,6 +666,15 @@ RIO_DE_JANEIRO_AREA_CITIES: Dict[str, Tuple[float, float]] = {
     "Tanguá": (-22.7306, -42.7131),
     "Cachoeiras de Macacu": (-22.4628, -42.6531),
     "Rio Bonito": (-22.7106, -42.6261),
+    "Petrópolis": (-22.5112, -43.1779),
+    "Teresópolis": (-22.4122, -42.9660),
+    "Nova Friburgo": (-22.2819, -42.5311),
+    "Volta Redonda": (-22.5231, -44.1042),
+    "Barra Mansa": (-22.5448, -44.1719),
+    "Angra dos Reis": (-23.0067, -44.3181),
+    "Cabo Frio": (-22.8794, -42.0186),
+    "Araruama": (-22.8747, -42.3428),
+    "Saquarema": (-22.9335, -42.5102),
 }
 
 
@@ -706,7 +716,7 @@ REGIONS: Dict[str, RegionConfig] = {
     ),
     "rio_de_janeiro": RegionConfig(
         key="rio_de_janeiro",
-        label="Rio de Janeiro + 50 km",
+        label="Rio de Janeiro + 100 km",
         main_city="Rio de Janeiro",
         abbreviation="RJ",
         center=RIO_DE_JANEIRO_CENTER,
