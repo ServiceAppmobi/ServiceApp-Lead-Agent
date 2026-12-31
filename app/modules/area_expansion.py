@@ -1,11 +1,9 @@
 """Stopniowe rozszerzanie obszaru poszukiwań leadów.
 
-Reguła (Pawel, 17.12.2026): jeżeli w bieżącym obszarze (São Paulo /
-Rio de Janeiro + 100 km) nie ma wystarczającej liczby leadów, żeby
-wykorzystać dzienny limit wysyłki (20 e-maili/dzień/region, twardy
-cap), agent ma samoczynnie powiększać obszar działania — większe
-pierścienie miast, potem cały stan, potem cała Brazylia — aż limit
-zostanie osiągnięty albo skończą się pierścienie. Limit nigdy nie
+Polityka (31.12.2026): oba regiony startują z bazowym promieniem 100 km.
+Dopiero po 10 kolejnych zakończonych dniach bez osiągnięcia dziennego
+limitu wysyłek aktywowany jest jeden dodatkowy obszar do 200 km. Nie
+rozszerzamy automatycznie dalej na cały stan ani Brazylię. Limit nigdy nie
 jest przekraczany (pilnuje go verifier), trafność i wyszukiwanie
 usługodawców w pobliżu leada działają tak samo na każdym pierścieniu,
 a duplikaty odsiewa ingest (raw_id) i verifier (7 dni).
@@ -21,14 +19,6 @@ Coords = Tuple[float, float]
 
 # Miasta dokładane na kolejnych pierścieniach (współrzędne siedzib).
 _SP_RINGS: List[Tuple[str, float, Dict[str, Coords]]] = [
-    ("São Paulo + 100 km", 100.0, {
-        "Campinas": (-22.9099, -47.0626), "Santos": (-23.9608, -46.3336),
-        "São José dos Campos": (-23.2237, -45.9009),
-        "Jundiaí": (-23.1864, -46.8842), "Sorocaba": (-23.5015, -47.4526),
-        "São Vicente": (-23.9631, -46.3919), "Praia Grande": (-24.0089, -46.4124),
-        "Guarujá": (-23.9939, -46.2564), "Indaiatuba": (-23.0903, -47.2181),
-        "Itu": (-23.2642, -47.2993),
-    }),
     ("São Paulo + 200 km", 200.0, {
         "Piracicaba": (-22.7253, -47.6492), "Limeira": (-22.5646, -47.4017),
         "Rio Claro": (-22.4114, -47.5614), "Araraquara": (-21.7947, -48.1756),
@@ -83,12 +73,12 @@ class ExpansionRing:
 
 
 def expansion_rings(region_key: str | None = None) -> List[ExpansionRing]:
-    """Pierścienie poza bazowym +50 km, w kolejności rozszerzania."""
+    """Jeden opcjonalny pierścień 200 km, aktywowany po 10 słabszych dniach."""
     key = region_key or ACTIVE_REGION.key
     rings = _RIO_RINGS if key == "rio_de_janeiro" else _SP_RINGS
-    result = [ExpansionRing(label, radius, dict(cities)) for label, radius, cities in rings]
-    result.append(ExpansionRing("Brasil", 4000.0, dict(_BRAZIL)))
-    return result
+    # The 100 km area is now the base configuration for both regions.
+    # The only delayed expansion is the 200 km ring; no wider automatic jump.
+    return [ExpansionRing(label, radius, dict(cities)) for label, radius, cities in rings[:1]]
 
 
 def apply_ring(ring: ExpansionRing) -> List[str]:
