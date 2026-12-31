@@ -1,7 +1,8 @@
 """Rozszerzanie obszaru aż do dziennego limitu 20/dzień/region."""
 from __future__ import annotations
 
-from app.config import ACTIVE_REGION, find_service_area_city
+from app.config import ACTIVE_REGION, REGIONS, find_service_area_city
+from app.modules.matcher import haversine_km
 from app.modules.area_expansion import apply_ring, expansion_rings, restore_base_area
 from app import pipeline
 from app.database import Database
@@ -16,6 +17,11 @@ def test_rings_grow_to_brazil_for_both_regions():
         assert len(rings) == 1
         assert rings[0].radius_km == 200.0
         assert "Brasília" not in rings[0].added_cities
+        center = REGIONS[key].center
+        assert all(
+            haversine_km(*center, *coords) <= 200.0
+            for coords in rings[0].added_cities.values()
+        )
 
 
 def test_apply_ring_makes_city_resolvable_and_restores():
